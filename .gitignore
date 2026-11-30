@@ -10,3 +10,7 @@ bench/.pio/
 
 # keep the generated font asset (reproducible via tools/gen_font.py)
 !font.bin
+
+# private key material — regenerate with tools/gen_cert.sh
+certs/key.pem
+certs/cert.h
