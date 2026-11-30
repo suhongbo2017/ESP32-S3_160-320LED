@@ -1,0 +1,12 @@
+# build output
+.pio/
+bench/.pio/
+*.bin
+# generated / throwaway assets
+*.png
+*.rgb565
+.shot-*.png
+.mirror/
+
+# keep the generated font asset (reproducible via tools/gen_font.py)
+!font.bin
