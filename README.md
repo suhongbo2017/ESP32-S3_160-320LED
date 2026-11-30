@@ -2,6 +2,16 @@
 
 > 串口：**2026-11-30 起 CH340 枚举为 COM3**（旧记录里写 COM4）。USB 重插后编号可能再变，烧录前先 `pio device list` 确认，`platformio.ini` 的 `upload_port`/`monitor_port` 跟着改。
 
+## 0. 构建前必做
+
+仓库**不包含**自签私钥（`certs/key.pem`、`certs/cert.h`）。首次编译前先生成，否则 `pio run` 会因缺 `cert.h` 失败：
+
+```bash
+bash tools/gen_cert.sh 192.168.99.38 192.168.99.8 p25.local
+```
+
+SAN 必须包含你实际访问用的 IP/域名；换地址后要重签并重烧。
+
 ## 1. 接线
 
 面板 2×8 IDC 座子，逐行对应（owner 实测表）：
