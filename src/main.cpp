@@ -174,6 +174,10 @@ static void flushFrame() { if (dma_display) dma_display->flipDMABuffer(); }
  */
 static uint16_t *shadow565 = nullptr;
 
+/* Set by /clear: the idle redraw would otherwise paint the idle text right back over the black.
+ * Cleared by any real content request (/text, /image, /pixel, /anim/play, /notify, /idle). */
+static bool blankHold = false;
+
 static void shadowInit() {
   if (!shadow565) shadow565 = (uint16_t *)heap_caps_malloc(128 * 64 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!shadow565) shadow565 = (uint16_t *)malloc(128 * 64 * 2);
@@ -997,6 +1001,7 @@ static void buildTextResponse(const char *body, char *resp, size_t respLen, int 
 
 static bool applyImage(const uint8_t *p, size_t len) {
   if (!dma_display) return false;
+  blankHold = false;
   const int W = dma_display->width(), H = dma_display->height();
   if (len != (size_t)W * H * 2) return false;
   demo_on = false;
@@ -1055,6 +1060,14 @@ static uint32_t animFpsMax() {
  * is what left the board with no headroom during a 300-frame upload. */
 #define ANIM_PSRAM_RESERVE ANIM_PSRAM_KEEP
 /* One allocation of the whole frame area, made at boot while the heap is still tidy. */
+/* Stop playback but keep the frame pool: /clear and /stop must both end up here, otherwise the
+ * player keeps overwriting the screen every delay_ms and "black screen" never stays black. */
+static void animStopNow() {
+  animPlaying = false;
+  animCur = 0;
+  animShown = 0;
+}
+
 static bool animReserve() {
   if (animBuf) return true;
   const size_t bytes = (size_t)ANIM_MAX_FRAMES * ANIM_FRAME_BYTES;
@@ -1351,6 +1364,7 @@ static void drawWrappedBlock(const char *text, uint16_t colour, uint8_t align, u
 
 static void drawIdle() {
   mode = M_IDLE;
+  if (blankHold) return;          /* /clear asked for a black screen: keep it black */
   current = nullptr;
   if (!dma_display) return;
   const int W = dma_display->width(), H = dma_display->height();
@@ -1493,7 +1507,8 @@ static void jsonStatus(char *out, size_t outLen) {
            "\"frame_mean\":%u,\"eff_bright\":%u,\"agc_budget\":%u,\"cap\":%u,"
            "\"boost_left_s\":%u,\"est_mA\":%u,\"i_full_mA\":%u,"
            "\"marq_x\":%d,\"marq_speed_ms\":%u,\"marq_total\":%d,"
-           "\"frame_hash\":\"0x%08X\",\"psram_free\":%u,\"sleep\":%d,\"build\":\"%s\"}",
+           "\"frame_hash\":\"0x%08X\",\"psram_free\":%u,\"sleep\":%d,"
+           "\"anim\":%s,\"blank\":%s,\"build\":\"%s\"}",
            net, ip.c_str(), ip_static ? "static" : "dhcp",
            sta_ssid.length() ? sta_ssid.c_str() : "",
            (ap_mode || WiFi.status() != WL_CONNECTED) ? 0 : WiFi.RSSI(),
@@ -1507,7 +1522,8 @@ static void jsonStatus(char *out, size_t outLen) {
            (unsigned)(boostUntil ? ((int32_t)(boostUntil - millis()) > 0
                                         ? (boostUntil - millis() + 999) / 1000 : 0) : 0),
            (unsigned)estmA, (unsigned)iFullmA, (int)marqX, (unsigned)marqSpeedMs, (int)marqTotal,
-           (unsigned)frameHash, (unsigned)ESP.getFreePsram(), (int)WiFi.getSleep(), PAGE_BUILD);
+           (unsigned)frameHash, (unsigned)ESP.getFreePsram(), (int)WiFi.getSleep(),
+           animPlaying ? "true" : "false", blankHold ? "true" : "false", PAGE_BUILD);
 }
 
 /* ------------------------- minimal HTTP server + page ------------------------- */
@@ -3364,8 +3380,17 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/clear")) {
     demo_on = false;
+    animStopNow();                       /* otherwise the player repaints 80 ms later */
+    scrollActive = false;
+    vActive = false;
+    marqText = "";
+    qLen = 0;
+    qHead = 0;
+    current = nullptr;
     clearAll();
-    snprintf(respBuf, RESPBUF_SIZE, "cleared\n");
+    blankHold = true;                    /* keep idle from redrawing over the black */
+    mode = M_IDLE;
+    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"mode\":\"off\",\"anim\":false}\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/netip")) {
     /* {"ip":"192.168.99.38","mask":"255.255.255.0","gw":"192.168.99.1"} or {"mode":"dhcp"}.
      * Writes NVS and reboots so the new address is applied before anything else runs. */
@@ -3446,6 +3471,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/notify")) {
     char text[512], colStr[16], bgStr[16], alStr[16], numStr[16];
+    blankHold = false;
     if (!jsonField((const char *)reqBuf, "text", text, sizeof(text))) {
       code = 400; snprintf(respBuf, RESPBUF_SIZE, "通知内容不能为空（缺少 \"text\"）\n");
     } else {
@@ -3482,6 +3508,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       }
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/marquee")) {
+    blankHold = false;
     char text[512], colStr[16], numStr[16], loopStr[16];
     if (!jsonField((const char *)reqBuf, "text", text, sizeof(text))) {
       code = 400; snprintf(respBuf, RESPBUF_SIZE, "通知内容不能为空（缺少 \"text\"）\n");
@@ -3512,13 +3539,16 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
                (unsigned)marqSpeedMs, (unsigned)marqSpeedPxSrc, marqLoop ? "true" : "false");
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/stop")) {
+    animStopNow();
     qLen = 0; qHead = 0; current = nullptr;
     scrollActive = false; vActive = false;
     marqText = "";
+    blankHold = false;                   /* /stop shows the idle screen on purpose */
     drawIdle();
-    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"mode\":\"idle\"}\n");
+    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"mode\":\"idle\",\"anim\":false}\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/idle")) {
     char text[256], colStr[16];
+    blankHold = false;
     if (jsonField((const char *)reqBuf, "text", text, sizeof(text))) idleText = String(text);
     if (jsonField((const char *)reqBuf, "color", colStr, sizeof(colStr)))
       idleColour = parseColourStr(colStr, idleColour);
@@ -3580,6 +3610,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       (void)haveSize;
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/text")) {
+    blankHold = false;
     buildTextResponse((const char *)reqBuf, respBuf, RESPBUF_SIZE, code);
   } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/begin")) {
     char numStr[16];
@@ -3651,6 +3682,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/play")) {
     char loopStr[16];
+    blankHold = false;
     if (!animBuf || !animFrames) {
       code = 400;
       snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":false,\"err\":\"no frames uploaded\"}\n");
@@ -3672,7 +3704,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/stop")) {
     if (animPlaying) animElapsedMs = millis() - animPlayStartMs;
-    animPlaying = false;
+    animStopNow();
     Serial.printf("[ANIM] stop cur=%u frames=%u shown=%u elapsed=%ums\n", (unsigned)animCur,
                   (unsigned)animFrames, (unsigned)animShown, (unsigned)animElapsedMs);
     if (mode == M_ANIM) drawIdle();
