@@ -197,7 +197,7 @@ static uint32_t fnv1a(uint32_t h, const void *data, size_t n) {
   for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
   return h;
 }
-enum ScreenMode { M_IDLE = 0, M_NOTIFY, M_MARQUEE };
+enum ScreenMode { M_IDLE = 0, M_NOTIFY, M_MARQUEE, M_ANIM };
 static ScreenMode mode = M_IDLE;
 
 static uint32_t frameHash = 0;      /* FNV-1a of the current frame's content */
@@ -1011,6 +1011,77 @@ static bool applyImage(const uint8_t *p, size_t len) {
   return true;
 }
 
+/* ============================ /anim: GIF frames kept in PSRAM ============================
+ * The host decodes the GIF and uploads finished 128x64 RGB565 frames; playback is local, so the
+ * network is only used while uploading. 16 KB per frame, at most 300 frames (4.8 MB) in PSRAM.
+ */
+/* Measured on this board: 200 frames (3.3 MB) and 300 frames (4.9 MB) in PSRAM drag every HTTP
+ * request to 2-5 s - the frame buffer eats the bandwidth the WiFi stack needs. 100 frames
+ * (1.6 MB) is the largest size that keeps /status at 20-120 ms. */
+#define ANIM_MAX_FRAMES 100
+/* A frame costs ~40 ms (8192 drawPixel + the ~22 ms DMA flip). At 25 fps the loop never yields and
+ * every HTTP request starves (/status timed out during playback). 12 fps leaves half the time free. */
+#define ANIM_MIN_DELAY_MS 80
+#define ANIM_PSRAM_KEEP  (1u * 1024u * 1024u)   /* never allocate the last megabyte */
+#define ANIM_FRAME_BYTES (128 * 64 * 2)
+static uint8_t *animBuf = nullptr;
+static uint16_t animCap = 0;           /* frames the buffer can hold */
+static uint16_t animFrames = 0;        /* frames announced by /anim/begin */
+static uint16_t animDelayMs = 60;      /* effective delay (>= ANIM_MIN_DELAY_MS) */
+static uint16_t animDelayReq = 60;     /* what the caller asked for */
+static volatile bool animPlaying = false;
+static bool animLoop = true;
+static uint16_t animCur = 0;
+static uint32_t animNextMs = 0;
+static uint32_t animShown = 0;         /* frames actually shown since play started */
+static uint32_t animPlayStartMs = 0;
+static uint32_t animElapsedMs = 0;     /* frozen while not playing */
+static uint32_t animCostUsSum = 0, animCostCount = 0;
+
+/* fastest playback this hardware can sustain: one frame costs applyImage (~draw 8192 px) + flip */
+static uint32_t animFpsMax() {
+  if (!animCostCount) return 40;
+  const uint32_t us = animCostUsSum / animCostCount;
+  uint32_t fps = us ? (1000000u + us / 2) / us : 40;
+  if (fps > 200) fps = 200;
+  if (fps < 1) fps = 1;
+  return fps;
+}
+
+/* How many frames we may hold right now: the protocol ceiling, minus what the rest of the firmware
+ * needs (TCP windows, TLS buffers, the two DMA framebuffers). Allocating right up to the PSRAM edge
+ * is what left the board with no headroom during a 300-frame upload. */
+#define ANIM_PSRAM_RESERVE ANIM_PSRAM_KEEP
+/* One allocation of the whole frame area, made at boot while the heap is still tidy. */
+static bool animReserve() {
+  if (animBuf) return true;
+  const size_t bytes = (size_t)ANIM_MAX_FRAMES * ANIM_FRAME_BYTES;
+  animBuf = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!animBuf) {
+    Serial.printf("[ANIM] reserve failed (%u B), psram_free=%u\n", (unsigned)bytes,
+                  (unsigned)ESP.getFreePsram());
+    animCap = 0;
+    return false;
+  }
+  animCap = ANIM_MAX_FRAMES;
+  Serial.printf("[ANIM] reserved %u B for %u frames\n", (unsigned)bytes, (unsigned)animCap);
+  return true;
+}
+
+static uint16_t animMaxFramesPossible() {
+  const uint32_t freeBytes = (uint32_t)ESP.getFreePsram() + (uint32_t)animCap * ANIM_FRAME_BYTES;
+  if (freeBytes <= ANIM_PSRAM_RESERVE) return 0;
+  uint32_t n = (freeBytes - ANIM_PSRAM_RESERVE) / ANIM_FRAME_BYTES;
+  if (n > ANIM_MAX_FRAMES) n = ANIM_MAX_FRAMES;
+  return (uint16_t)n;
+}
+
+/* Show one uploaded frame: same path as /image, so the shadow frame (/frame) stays truthful. */
+static bool animShow(uint16_t idx) {
+  if (!animBuf || !dma_display || idx >= animFrames) return false;
+  return applyImage(animBuf + (size_t)idx * ANIM_FRAME_BYTES, ANIM_FRAME_BYTES);
+}
+
 /* ---------------------------------- WiFi ---------------------------------- */
 
 static Preferences nvs;
@@ -1392,7 +1463,8 @@ static const char *resetReasonName() {
 
 static void jsonStatus(char *out, size_t outLen) {
   const char *net = ap_mode ? "AP" : (WiFi.status() == WL_CONNECTED ? "STA" : "down");
-  const char *scr = mode == M_NOTIFY ? "notify" : (mode == M_MARQUEE ? "marquee" : "idle");
+  const char *scr = mode == M_NOTIFY ? "notify"
+                  : (mode == M_MARQUEE ? "marquee" : (mode == M_ANIM ? "anim" : "idle"));
   const String ip = ap_mode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
   snprintf(out, outLen,
            "{\"net\":\"%s\",\"ip\":\"%s\",\"ip_mode\":\"%s\",\"ssid\":\"%s\",\"rssi\":%d,"
@@ -1403,7 +1475,7 @@ static void jsonStatus(char *out, size_t outLen) {
            "\"frame_mean\":%u,\"eff_bright\":%u,\"agc_budget\":%u,\"cap\":%u,"
            "\"boost_left_s\":%u,\"est_mA\":%u,\"i_full_mA\":%u,"
            "\"marq_x\":%d,\"marq_speed_ms\":%u,\"marq_total\":%d,"
-           "\"frame_hash\":\"0x%08X\",\"build\":\"%s\"}",
+           "\"frame_hash\":\"0x%08X\",\"psram_free\":%u,\"build\":\"%s\"}",
            net, ip.c_str(), ip_static ? "static" : "dhcp",
            sta_ssid.length() ? sta_ssid.c_str() : "",
            (ap_mode || WiFi.status() != WL_CONNECTED) ? 0 : WiFi.RSSI(),
@@ -1417,7 +1489,7 @@ static void jsonStatus(char *out, size_t outLen) {
            (unsigned)(boostUntil ? ((int32_t)(boostUntil - millis()) > 0
                                         ? (boostUntil - millis() + 999) / 1000 : 0) : 0),
            (unsigned)estmA, (unsigned)iFullmA, (int)marqX, (unsigned)marqSpeedMs, (int)marqTotal,
-           (unsigned)frameHash, PAGE_BUILD);
+           (unsigned)frameHash, (unsigned)ESP.getFreePsram(), PAGE_BUILD);
 }
 
 /* ------------------------- minimal HTTP server + page ------------------------- */
@@ -1472,6 +1544,10 @@ details.adv summary{font-size:12px;color:#9ad;cursor:pointer;padding:5px 0}
 .small{font-size:11px;color:#9ad}
 @media (max-height:600px){#tprev{width:192px;height:96px}#prev{width:min(100%,192px)}textarea{height:26px}h2{display:none}footer{display:none}}
 .hint{font-size:11px;color:#888;margin:4px 0}
+.hint.ok{color:#4ade80}.hint.err{color:#f87171}
+#gprog{height:6px;background:#1c1c1c;border:1px solid #333;border-radius:4px;overflow:hidden;margin:4px 0}
+#gprog i{display:block;height:100%;width:0;background:#2d7ef7;transition:width .1s linear}
+button:disabled{opacity:.45}
 </style></head><body>
 <header id="top">
  <div class="row1"><h1>P2.5 128x64 <span id="pb" class="small">build __BUILD__</span></h1>
@@ -1556,6 +1632,19 @@ details.adv summary{font-size:12px;color:#9ad;cursor:pointer;padding:5px 0}
  </details>
  <div class="row"><canvas id="prev" width="128" height="64"></canvas></div>
  <div class="hint">1:1=视窗内容直缩 128×64；photo/pixel 量化；duo 两色；mono 黑白。</div>
+ <details class="adv" id="gbox"><summary>动图（GIF → 上传播放）</summary>
+  <div class="row"><input type="file" id="gfile" accept="image/gif">
+   <label>适配 <select id="gfit"><option value="cover" selected>cover</option><option value="contain">contain</option><option value="stretch">stretch</option></select></label>
+  </div>
+  <div class="small" id="ginfo">未选 GIF</div>
+  <div class="row" style="gap:4px">
+   <button id="bgif" onclick="gifPlay()">上传播放</button>
+   <button class="gray" id="bgifstop" onclick="gifStop()">停止</button>
+  </div>
+  <div id="gprog"><i></i></div>
+  <div class="hint" id="gmsg">128×64 RGB565 · 每帧 16384 B</div>
+  <div class="small" id="gcap">设备上限 <b id="gcapN">100</b> 帧</div>
+ </details>
 </section>
 </main>
 <footer>P2.5 128×64 · ESP32-S3 N16R8 · AGC 预算可在串口用 pwr 调整</footer>
@@ -1988,6 +2077,328 @@ function cropCheck(){
   }
 }
 window.addEventListener('resize',()=>{ if(img.naturalWidth){ redraw(); cropCheck(); layoutCheck(); } });
+/* ---------------- 动图：浏览器解码 GIF → 128x64 RGB565 → /anim 上传播放 ---------------- */
+const GW=128, GH=64, FRAME_B=GW*GH*2, HARD=300;   /* HARD: 浏览器端最多解码多少帧（只为内存兜底） */
+let GMAX=100;                                      /* 设备上限：/anim/status 的 max_frames；拿不到时兜底 100 */
+const gFile=document.getElementById('gfile'), gFit=document.getElementById('gfit'),
+      gInfo=document.getElementById('ginfo'), gMsg=document.getElementById('gmsg'),
+      gBar=document.querySelector('#gprog i'), gBtn=document.getElementById('bgif');
+const gSrc=document.createElement('canvas'), gSrcCtx=gSrc.getContext('2d',{willReadFrequently:true});
+const gDst=document.createElement('canvas'); gDst.width=GW; gDst.height=GH;
+const gDstCtx=gDst.getContext('2d',{willReadFrequently:true});
+let gAnim=null, gBusy=false;
+
+function gSetBar(f,txt){
+  gBar.style.width=Math.round(f*100)+'%';
+  if(txt===undefined) return;
+  gMsg.textContent=txt; gMsg.className='hint';
+}
+function gSetMsg(t,ok){ gMsg.textContent=t; gMsg.className='hint '+(ok?'ok':'err'); }
+function gSetBusy(b){
+  gBusy=b;
+  ['bsend'].forEach(id=>{ const e=document.getElementById(id); if(e) e.disabled=b; });
+  document.querySelectorAll('#act-text button').forEach(e=>{ e.disabled=b; });
+  gBtn.disabled=b;
+}
+
+/* minimal GIF decoder: no CDN, no dependency. Frames -> RGBA, disposal 0-3, transparency, interlace. */
+function gifLZW(min,src,npix){
+  const out=new Uint8Array(npix); let op=0;
+  const prefix=new Int32Array(4096), suffix=new Uint8Array(4096),
+        firstOf=new Uint8Array(4096), stack=new Uint8Array(4097);
+  const clear=1<<min, eoi=clear+1;
+  for(let i=0;i<clear;i++){ prefix[i]=-1; suffix[i]=i; firstOf[i]=i; }
+  let size=min+1, next=eoi+1, prev=-1, acc=0, nacc=0, bp=0;
+  while(op<npix){
+    while(nacc<size){ if(bp>=src.length) return out; acc|=src[bp++]<<nacc; nacc+=8; }
+    const code=acc&((1<<size)-1); acc>>>=size; nacc-=size;
+    if(code===clear){ size=min+1; next=eoi+1; prev=-1; continue; }
+    if(code===eoi) break;
+    if(prev<0){
+      if(code>=clear) break;
+      out[op++]=suffix[code]; prev=code; continue;
+    }
+    let c=code, sp=0;
+    if(code>=next){ if(code!==next) break; stack[sp++]=firstOf[prev]; c=prev; }
+    while(c>=clear){ if(sp>4095) break; stack[sp++]=suffix[c]; c=prefix[c]; }
+    stack[sp++]=suffix[c];
+    const firstCh=stack[sp-1];
+    while(sp>0 && op<npix) out[op++]=stack[--sp];
+    if(next<4096){
+      prefix[next]=prev; suffix[next]=firstCh; firstOf[next]=firstOf[prev]; next++;
+      if(next===(1<<size) && size<12) size++;
+    }
+    prev=code;
+  }
+  return out;
+}
+function gifParse(buf){
+  const u=new Uint8Array(buf);
+  if(u.length<14) throw new Error('不是 GIF（文件过短）');
+  const h=String.fromCharCode(u[0],u[1],u[2],u[3],u[4],u[5]);
+  if(h!=='GIF87a' && h!=='GIF89a') throw new Error('不是 GIF 文件');
+  const sw=u[6]|(u[7]<<8), sh=u[8]|(u[9]<<8), pk=u[10];
+  if(!sw||!sh) throw new Error('GIF 尺寸非法');
+  let p=13, gpal=null;
+  if(pk&0x80){ const n=2<<(pk&7); if(p+n*3>u.length) throw new Error('GIF 调色板截断'); gpal=u.subarray(p,p+n*3); p+=n*3; }
+  const px=new Uint8ClampedArray(sw*sh*4);
+  const frames=[];
+  let delay=100, trans=-1, disposal=0, prevRect=null, prevDisp=0, backup=null;
+  const blocks=()=>{
+    const parts=[]; let len;
+    while(p<u.length && (len=u[p++])!==0){
+      if(p+len>u.length) throw new Error('GIF 数据截断');
+      parts.push(u.subarray(p,p+len)); p+=len;
+    }
+    return parts;
+  };
+  const fillRect=(r,a)=>{
+    for(let y=r.y;y<r.y+r.h && y<sh;y++)
+      for(let x=r.x;x<r.x+r.w && x<sw;x++){
+        const o=(y*sw+x)*4; px[o]=0; px[o+1]=0; px[o+2]=0; px[o+3]=a;
+      }
+  };
+  while(p<u.length){
+    const b=u[p++];
+    if(b===0x3B) break;
+    if(b===0x21){
+      const label=u[p++];
+      if(label===0xF9){
+        const len=u[p++]; if(len<4 || p+len>u.length) throw new Error('GIF 控制块损坏');
+        const g=u[p];
+        disposal=(g>>2)&7; trans=(g&1)?u[p+3]:-1; delay=(u[p+1]|(u[p+2]<<8))*10;
+        p+=len; if(u[p]===0) p++;
+      } else { blocks(); }
+      continue;
+    }
+    if(b!==0x2C) throw new Error('GIF 结构异常（偏移 '+p+'）');
+    if(p+9>u.length) throw new Error('GIF 帧头截断');
+    const ix=u[p]|(u[p+1]<<8), iy=u[p+2]|(u[p+3]<<8),
+          iw=u[p+4]|(u[p+5]<<8), ih=u[p+6]|(u[p+7]<<8), ipk=u[p+8];
+    p+=9;
+    let pal=gpal;
+    if(ipk&0x80){ const n=2<<(ipk&7); if(p+n*3>u.length) throw new Error('GIF 局部调色板截断'); pal=u.subarray(p,p+n*3); p+=n*3; }
+    if(!pal) throw new Error('GIF 缺少调色板');
+    if(p>=u.length) throw new Error('GIF 帧数据缺失');
+    const min=u[p++], interlaced=!!(ipk&0x40);
+    const parts=blocks();
+    let total=0; for(let i=0;i<parts.length;i++) total+=parts[i].length;
+    const comp=new Uint8Array(total); let o=0;
+    for(let i=0;i<parts.length;i++){ comp.set(parts[i],o); o+=parts[i].length; }
+    if(prevRect && prevDisp===2) fillRect(prevRect,0);
+    if(prevRect && prevDisp===3 && backup) px.set(backup);
+    if(disposal===3) backup=px.slice();
+    const idx=gifLZW(min,comp,iw*ih);
+    const rows=[];
+    if(interlaced){
+      for(let y=0;y<ih;y+=8) rows.push(y);
+      for(let y=4;y<ih;y+=8) rows.push(y);
+      for(let y=2;y<ih;y+=4) rows.push(y);
+      for(let y=1;y<ih;y+=2) rows.push(y);
+    } else { for(let y=0;y<ih;y++) rows.push(y); }
+    for(let r=0;r<rows.length;r++){
+      const y=iy+rows[r]; if(y>=sh) continue;
+      for(let x=0;x<iw;x++){
+        const X=ix+x; if(X>=sw) continue;
+        const ci=idx[r*iw+x]; if(ci===trans) continue;
+        const po=ci*3, q=(y*sw+X)*4;
+        px[q]=pal[po]; px[q+1]=pal[po+1]; px[q+2]=pal[po+2]; px[q+3]=255;
+      }
+    }
+    frames.push({rgba:px.slice(), delay:delay>0?delay:100});
+    prevRect={x:ix,y:iy,w:iw,h:ih}; prevDisp=disposal;
+    disposal=0; trans=-1; delay=100;
+  }
+  return {w:sw,h:sh,frames:frames};
+}
+function gFitRect(sw,sh,fit){
+  if(fit==='stretch') return [0,0,GW,GH];
+  const s=(fit==='contain')?Math.min(GW/sw,GH/sh):Math.max(GW/sw,GH/sh);
+  return [(GW-sw*s)/2,(GH-sh*s)/2,sw*s,sh*s];
+}
+function gTo565(d){
+  const out=new Uint8Array(FRAME_B);
+  for(let i=0,j=0;i<GW*GH;i++,j+=2){
+    const c=((d[i*4]>>3)<<11)|((d[i*4+1]>>2)<<5)|(d[i*4+2]>>3);
+    out[j]=c&255; out[j+1]=c>>8;
+  }
+  return out;
+}
+function gRasterize(sw,sh,fit){
+  gDstCtx.fillStyle='#000'; gDstCtx.fillRect(0,0,GW,GH);
+  const r=gFitRect(sw,sh,fit);
+  gDstCtx.drawImage(gSrc,r[0],r[1],r[2],r[3]);
+  return gTo565(gDstCtx.getImageData(0,0,GW,GH).data);
+}
+function gModeDelay(delays){
+  const m={}; let best=delays[0]||100, bn=0;
+  for(let i=0;i<delays.length;i++){ const d=delays[i]||100; m[d]=(m[d]||0)+1; if(m[d]>bn){ bn=m[d]; best=d; } }
+  return Math.max(10,Math.min(1000,best));
+}
+
+async function gifDecodeAll(buf,fit){
+  const frames=[], delays=[];
+  if(window.ImageDecoder && ImageDecoder.isTypeSupported && ImageDecoder.isTypeSupported('image/gif')){
+    const dec=new ImageDecoder({data:new Uint8Array(buf),type:'image/gif'});
+    try{
+      await dec.tracks.ready;
+      const total=dec.tracks.selectedTrack.frameCount;
+      const cnt=Math.min(total,HARD);
+      for(let i=0;i<cnt;i++){
+        const res=await dec.decode({frameIndex:i});
+        const im=res.image;
+        const d=Math.round((im.duration||100000)/1000);
+        gSrc.width=im.displayWidth; gSrc.height=im.displayHeight;
+        gSrcCtx.clearRect(0,0,gSrc.width,gSrc.height);
+        gSrcCtx.drawImage(im,0,0);
+        frames.push(gRasterize(gSrc.width,gSrc.height,fit));
+        delays.push(d||100);
+        im.close();
+      }
+      return {frames:frames,delays:delays,total:total,src:'ImageDecoder'};
+    } finally { if(dec.close) dec.close(); }
+  }
+  const g=gifParse(buf);
+  const cnt=Math.min(g.frames.length,HARD);
+  for(let i=0;i<cnt;i++){
+    const f=g.frames[i];
+    gSrc.width=g.w; gSrc.height=g.h;
+    gSrcCtx.putImageData(new ImageData(f.rgba,g.w,g.h),0,0);
+    frames.push(gRasterize(g.w,g.h,fit));
+    delays.push(f.delay||100);
+  }
+  return {frames:frames,delays:delays,total:g.frames.length,src:'内置解码'};
+}
+
+async function gifLoad(file){
+  if(!file) return;
+  gAnim=null; gBtn.textContent='上传播放'; gBtn.disabled=true;
+  gSetBar(0,'解码中…');
+  gInfo.textContent=file.name+' · 解码中';
+  try{
+    const buf=await file.arrayBuffer();
+    const t0=performance.now();
+    const r=await gifDecodeAll(buf,gFit.value);
+    if(!r.frames.length) throw new Error('GIF 里没有可解码的帧');
+    const ms=Math.round(performance.now()-t0);
+    gAnim={all:r.frames, delays:r.delays, frames:[], totalMs:0,
+           delay:gModeDelay(r.delays), uploaded:false, total:r.total, src:r.src};
+    gSlice();                                  /* 按设备上限切出真正要传的帧 */
+    const kb=Math.round(gAnim.frames.length*FRAME_B/1024);
+    gInfo.textContent=gAnim.frames.length+' 帧 · '+(gAnim.totalMs/1000).toFixed(1)+'s · '+kb+' KB · '+
+      (gAnim.frames.length*FRAME_B).toLocaleString()+' B'+(r.src==='内置解码'?'（内置解码）':'')+' · '+ms+' ms';
+    gBtn.disabled=false;
+  }catch(err){
+    gInfo.textContent='解码失败';
+    gSetMsg('解码失败：'+(err&&err.message?err.message:String(err)),false);
+    gSetBar(0);
+  }
+}
+/* 按设备上限切帧：GMAX 变了就重切，上传标记一并清掉 */
+function gSlice(){
+  if(!gAnim) return;
+  const n=Math.min(GMAX, gAnim.all.length);
+  gAnim.frames=gAnim.all.slice(0,n);
+  gAnim.delays=(gAnim.delays||[]).slice(0,n);
+  gAnim.totalMs=gAnim.delays.reduce((a,b)=>a+b,0);
+  gAnim.uploaded=false; gBtn.textContent='上传播放';
+  const el=document.getElementById('gcapN'); if(el) el.textContent=GMAX;
+  gSetMsg((gAnim.total>n)?('只取前 '+n+' 帧（原 '+gAnim.total+' 帧）')
+                         :('就绪：'+n+' 帧，点“上传播放”'),true);
+}
+/* 设备上限：只认 max_frames，兼容旧固件的 max_safe，都没有就兜底 100（300 会把这块板打到重启） */
+function gCapOf(j){
+  if(!j) return 0;
+  if(typeof j.max_frames==='number' && j.max_frames>0) return Math.floor(j.max_frames);
+  if(typeof j.max_safe==='number' && j.max_safe>0) return Math.floor(j.max_safe);
+  return 0;
+}
+async function animCap(){
+  const s=await call('/anim/status');
+  let dev=0;
+  if(s.ok){ try{ dev=gCapOf(JSON.parse(s.text)); }catch(_){} }
+  GMAX=Math.min(dev||100,HARD);
+  const el=document.getElementById('gcapN'); if(el) el.textContent=GMAX;
+  if(gAnim && !gAnim.uploaded) gSlice();
+  return GMAX;
+}
+function gBody(r){ try{ return JSON.parse(r.text); }catch(_){ return null; } }
+function gFailReason(r){
+  const j=gBody(r), err=(j&&j.err)?String(j.err):'';
+  if(r.code===413){
+    const m=gCapOf(j)||GMAX;
+    return '超过设备上限 '+m+' 帧（HTTP 413）';
+  }
+  if(err==='i out of range') return '设备重启或帧序号丢失，请重新开始';
+  if(r.code===400) return '设备拒绝（HTTP 400）：'+(err||r.text);
+  if(r.code===0) return '连不上或超时：'+r.text;
+  return '设备拒绝 HTTP '+r.code+(err?('：'+err):' '+r.text);
+}
+async function gifPlay(){
+  if(gBusy) return;
+  if(!gAnim){ show('先选一个 GIF',false); return; }
+  if(!gAnim.frames.length){ show('这个 GIF 没有可用帧',false); return; }
+  if(gAnim.uploaded){
+    const p=await jpost('/anim/play',{loop:true});
+    if(p.ok){ show('播放中（未重传）'+gAnim.frames.length+' 帧',true); gSetMsg('再次播放：只发了 /anim/play，未重传','ok'); }
+    else { gAnim.uploaded=false; gBtn.textContent='上传播放'; show('设备上没有帧，请重新上传：'+gFailReason(p),false); gSetMsg('设备侧帧已丢失，需重新上传',false); }
+    return;
+  }
+  gSetBusy(true);
+  try{
+    let b=await jpost('/anim/begin',{frames:gAnim.frames.length,delay_ms:gAnim.delay});
+    if(!b.ok && b.code===413){
+      const j=gBody(b), m=gCapOf(j);
+      if(m>0 && m<GMAX){
+        GMAX=Math.min(m,HARD); gSlice();      /* 设备给了更小的上限：按它重切一次再发 */
+        b=await jpost('/anim/begin',{frames:gAnim.frames.length,delay_ms:gAnim.delay});
+      }
+    }
+    if(!b.ok){ const why=gFailReason(b); show(why,false); gSetMsg('begin 失败：'+why,false); gSetBar(0); return; }
+    const n=gAnim.frames.length;
+    gSetBar(0,'0/'+n+' 帧');
+    for(let i=0;i<n;i++){
+      const ctrl=new AbortController(), to=setTimeout(()=>ctrl.abort(),8000);
+      let r;
+      try{
+        r=await fetch('/anim/frame?i='+i,{method:'POST',
+            headers:{'Content-Type':'application/octet-stream'},body:gAnim.frames[i],signal:ctrl.signal});
+      }catch(err){
+        clearTimeout(to); gSetBar(0); show('第 '+(i+1)+'/'+n+' 帧超时或断连',false);
+        gSetMsg('上传中断：第 '+(i+1)+' 帧，检查 WiFi 后重试',false); return;
+      }
+      clearTimeout(to);
+      if(!r.ok){
+        let txt=''; try{ txt=await r.text(); }catch(_){}
+        let err=''; try{ const j=JSON.parse(txt); err=(j&&j.err)?String(j.err):''; }catch(_){}
+        gSetBar(0);
+        if(err==='i out of range'){ show('设备重启或帧序号丢失，请重新开始',false);
+          gSetMsg('第 '+(i+1)+' 帧：设备重启或帧序号丢失，请重新开始',false); return; }
+        show('第 '+(i+1)+'/'+n+' 帧被拒 HTTP '+r.status+(err?('：'+err):''),false);
+        gSetMsg('第 '+(i+1)+' 帧被拒 HTTP '+r.status+(err?(' '+err):''),false); return;
+      }
+      gSetBar((i+1)/n,(i+1)+'/'+n+' 帧 · '+Math.round((i+1)*100/n)+'%');
+    }
+    const p=await jpost('/anim/play',{loop:true});
+    if(!p.ok){ gSetBar(0); show('播放失败：'+gFailReason(p),false); gSetMsg('play 失败：'+gFailReason(p),false); return; }
+    gAnim.uploaded=true; gBtn.textContent='播放';
+    const s=await call('/anim/status');
+    let dev='';
+    if(s.ok){ try{ const j=JSON.parse(s.text); dev=' ｜ 设备 frames='+j.frames+' delay='+j.delay_ms+'ms'; }catch(_){} }
+    show('播放中：'+n+' 帧 '+(n*gAnim.delay/1000).toFixed(1)+'s（'+gAnim.delay+'ms/帧）'+dev,true);
+    gSetMsg('已上传 '+n+' 帧（'+Math.round(n*FRAME_B/1024)+' KB）'+dev,'ok');
+  } finally { gSetBusy(false); }
+}
+async function gifStop(){
+  if(gBusy) return;
+  const r=await jpost('/anim/stop',{});
+  gSetBar(0);
+  if(r.ok){ show('已停止，屏回待机',true); gSetMsg('已停止；再点“播放”不会重传帧',true); }
+  else { show('停止失败：'+gFailReason(r),false); gSetMsg('stop 失败：'+gFailReason(r),false); }
+}
+gFile.onchange=e=>{ const f=e.target.files[0]; gifLoad(f); };
+gFit.onchange=()=>{ if(gAnim && gFile.files[0]) gifLoad(gFile.files[0]); };
+animCap();   /* 页面一加载就问一次设备上限，条目里直接显示真实 N */
 
 </script></body></html>)HTML";
 
@@ -2374,7 +2785,20 @@ static void pixelFrame(const uint8_t *in, int inW, int inH, const PixelOpts &o, 
   snprintf(resp, respLen, "{\"ok\":true,\"hash\":\"0x%08X\"}\n", (unsigned)lastFrameHash);
 }
 
-static char respBuf[40960];  /* three-view page: measured 24.5 KB after the one-screen rework; keep headroom */
+/* The embedded page is assembled here (view token + build stamp injected), so the buffer must be
+ * larger than the page itself: it was 40960 B while the page had grown to 42,210 B, which cut the
+ * last ~1.2 KB — the tail of the GIF script — and the browser reported gifPlay as undefined.
+ * 48 KB in PSRAM: the internal heap cannot afford another 48 KB. */
+#define RESPBUF_SIZE 49152u
+static char *respBuf = nullptr;
+
+static bool respAlloc() {
+  if (respBuf) return true;
+  respBuf = (char *)heap_caps_malloc(RESPBUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!respBuf) respBuf = (char *)malloc(RESPBUF_SIZE);          /* fallback: internal RAM */
+  if (respBuf) respBuf[0] = 0;
+  return respBuf != nullptr;
+}
 
 template <class C>
 static void httpSend(C &c, int code, const char *ctype, const char *body, size_t len,
@@ -2405,8 +2829,8 @@ static void httpSend(C &c, int code, const char *ctype, const char *body, size_t
     off += w;
     if (w == 0) delay(2);
   }
-  if (len > 1024) Serial.printf("[HTTP-TX] head=%u/%u body=%u/%u\n", (unsigned)hw,
-                                (unsigned)hn, (unsigned)off, (unsigned)len);
+  /* no per-response log here: for /anim/frame this line would add a serial write to every 16 KB
+   * upload, and the UART can be unread (which blocks). The [ANIM] frame log covers uploads. */
   /* On "Connection: close" the socket is about to be stopped, so give lwIP a moment to hand the
    * body over: wait until the send buffer reports the same free space twice (drained), capped at
    * 10 ms. The old fixed 120 ms was pure added latency on every non-keep-alive request. */
@@ -2548,6 +2972,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
   }
 
   size_t got = 0;
+  int animStored = -1;          /* /anim/frame body already written into the frame slot */
   if (contentLength) {
     if (!reqInit() || contentLength > 65536u || contentLength + 2 > REQ_BUF_SIZE) {
       static const char tooBig[] = "payload too large\n";
@@ -2555,19 +2980,30 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       closeConn(c);
       return 0;
     }
+    /* A frame upload is 16 KB of bulk data: read it directly into its PSRAM slot instead of copying
+     * it twice (WiFi -> reqBuf -> animBuf). Nothing is drawn here; playback does that later. */
+    uint8_t *bodyDst = reqBuf;
+    if (!strcmp(path, "/anim/frame") && contentLength == ANIM_FRAME_BYTES && animBuf) {
+      const int idx = qGetInt(query, "i", -1);
+      if (idx >= 0 && idx < (int)animFrames) {
+        bodyDst = animBuf + (size_t)idx * ANIM_FRAME_BYTES;
+        animStored = idx;
+      }
+    }
     const uint32_t deadline = millis() + 10000;
     while (got < contentLength && millis() < deadline) {
       const int avail = c.available();
       if (avail > 0) {
         const size_t want = (size_t)avail < (contentLength - got) ? (size_t)avail : (contentLength - got);
-        const int n = c.read(reqBuf + got, want);
+        const int n = c.read(bodyDst + got, want);
         if (n > 0) got += (size_t)n;
       } else {
         if (!c.connected()) break;
         delay(1);
       }
     }
-    reqBuf[got] = 0;
+    if (bodyDst != reqBuf) reqBuf[0] = 0;      /* handler must not parse frame bytes as JSON */
+    else reqBuf[got] = 0;
   } else if (reqBuf) {
     reqBuf[0] = 0;              /* no body: never let a handler parse the previous request's bytes */
   }
@@ -2581,13 +3017,14 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
   const char *location = nullptr;
   const char *rawBody = nullptr;      /* binary responses (/frame) bypass respBuf */
   size_t rawLen = 0;
+  if (!respAlloc()) { c.stop(); return 500; }
   respBuf[0] = 0;
   const bool headOnly = !strcmp(method, "HEAD");
 
   if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/api")) {
     /* one call that says which binary this is and which routes it implements */
     rtype = "application/json";
-    snprintf(respBuf, sizeof(respBuf),
+    snprintf(respBuf, RESPBUF_SIZE,
              "{\"build\":\"%s\",\"mac\":\"%s\",\"has_cap\":true,\"has_boost\":true,"
              "\"has_est_ma\":true,\"has_ical\":true,\"has_agc\":true,\"has_rst_crumb\":true,"
              "\"https\":%s,\"cert_san\":\"%s\",\"tls_ms\":%u,"
@@ -2608,15 +3045,15 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     const char *pos = strstr(INDEX_HTML, token);
     if (pos) {
       const size_t head = (size_t)(pos - INDEX_HTML);
-      snprintf(respBuf, sizeof(respBuf), "%.*s%s%s", (int)head, INDEX_HTML, "image", pos + strlen(token));
+      snprintf(respBuf, RESPBUF_SIZE, "%.*s%s%s", (int)head, INDEX_HTML, "image", pos + strlen(token));
     } else {
-      snprintf(respBuf, sizeof(respBuf), "%s", INDEX_HTML);
+      snprintf(respBuf, RESPBUF_SIZE, "%s", INDEX_HTML);
     }
     char *bp = strstr(respBuf, "__BUILD__");
     if (bp) {
       const size_t tl = strlen("__BUILD__"), bl = strlen(PAGE_BUILD);
       const size_t tail = strlen(bp + tl) + 1;
-      if ((size_t)(bp - respBuf) + bl + tail < sizeof(respBuf)) {
+      if ((size_t)(bp - respBuf) + bl + tail < RESPBUF_SIZE) {
         memmove(bp + bl, bp + tl, tail);
         memcpy(bp, PAGE_BUILD, bl);
       }
@@ -2625,7 +3062,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     uint32_t hh = 2166136261u;
     for (size_t i = 0; i < nb; i++) { hh ^= (uint8_t)respBuf[i]; hh *= 16777619u; }
     rtype = "application/json";
-    snprintf(respBuf, sizeof(respBuf),
+    snprintf(respBuf, RESPBUF_SIZE,
              "{\"build\":\"%s\",\"bytes\":%u,\"fnv\":\"0x%08X\",\"has_stage\":%s,\"has_box\":%s,"
              "\"mac\":\"%s\",\"uptime_ms\":%u}\n",
              PAGE_BUILD, (unsigned)nb, (unsigned)hh,
@@ -2639,15 +3076,15 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     rtype = "application/octet-stream";
     rawBody = (const char *)shadow565;
     rawLen = 128 * 64 * 2;
-    if (!rawBody) { code = 500; rtype = "text/plain"; rawBody = nullptr; snprintf(respBuf, sizeof(respBuf), "no frame buffer\n"); }
+    if (!rawBody) { code = 500; rtype = "text/plain"; rawBody = nullptr; snprintf(respBuf, RESPBUF_SIZE, "no frame buffer\n"); }
   } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/status")) {
     rtype = "application/json";
-    jsonStatus(respBuf, sizeof(respBuf));
+    jsonStatus(respBuf, RESPBUF_SIZE);
   } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/music.html")) {
     /* the music page was removed; old bookmarks land back on the text page */
     code = 302;
     location = "/";
-    snprintf(respBuf, sizeof(respBuf), "moved to /\n");
+    snprintf(respBuf, RESPBUF_SIZE, "moved to /\n");
   } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) &&
              (!strcmp(path, "/") || !strcmp(path, "/text.html") || !strcmp(path, "/image.html"))) {
     rtype = "text/html; charset=utf-8";
@@ -2657,9 +3094,9 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     const char *pos = strstr(INDEX_HTML, token);
     if (pos) {
       const size_t head = (size_t)(pos - INDEX_HTML);
-      snprintf(respBuf, sizeof(respBuf), "%.*s%s%s", (int)head, INDEX_HTML, view, pos + strlen(token));
+      snprintf(respBuf, RESPBUF_SIZE, "%.*s%s%s", (int)head, INDEX_HTML, view, pos + strlen(token));
     } else {
-      snprintf(respBuf, sizeof(respBuf), "%s", INDEX_HTML);
+      snprintf(respBuf, RESPBUF_SIZE, "%s", INDEX_HTML);
     }
     { /* stamp the build in place - no big stack temp (the loop task stack is only 8 KB) */
       const char *tok = "__BUILD__";
@@ -2667,7 +3104,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       if (bp) {
         const size_t tl = strlen(tok), bl = strlen(PAGE_BUILD);
         const size_t tail = strlen(bp + tl) + 1;
-        if ((size_t)(bp - respBuf) + bl + tail < sizeof(respBuf)) {
+        if ((size_t)(bp - respBuf) + bl + tail < RESPBUF_SIZE) {
           memmove(bp + bl, bp + tl, tail);
           memcpy(bp, PAGE_BUILD, bl);
         }
@@ -2676,7 +3113,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
   } else if (!strcmp(method, "POST") && !strcmp(path, "/clear")) {
     demo_on = false;
     clearAll();
-    snprintf(respBuf, sizeof(respBuf), "cleared\n");
+    snprintf(respBuf, RESPBUF_SIZE, "cleared\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/netip")) {
     /* {"ip":"192.168.99.38","mask":"255.255.255.0","gw":"192.168.99.1"} or {"mode":"dhcp"}.
      * Writes NVS and reboots so the new address is applied before anything else runs. */
@@ -2685,7 +3122,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     jsonField(body, "mode", mode, sizeof(mode));
     if (!strcmp(mode, "dhcp")) {
       netSave("", "", "");
-      snprintf(respBuf, sizeof(respBuf),
+      snprintf(respBuf, RESPBUF_SIZE,
                "{\"ok\":true,\"ip_mode\":\"dhcp\",\"reboot\":true}\n");
       rebootAt = millis() + 800;
       Serial.println("[NET] static address cleared, rebooting to DHCP");
@@ -2699,25 +3136,25 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       IPAddress a, m, g;
       if (!haveIp || !haveMask || !haveGw) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "need \"ip\", \"mask\", \"gw\" (or {\"mode\":\"dhcp\"})\n");
+        snprintf(respBuf, RESPBUF_SIZE, "need \"ip\", \"mask\", \"gw\" (or {\"mode\":\"dhcp\"})\n");
       } else if (!parseIPv4(ip, a) || !parseIPv4(mask, m) || !parseIPv4(gw, g)) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "ip/mask/gw must be dotted quads\n");
+        snprintf(respBuf, RESPBUF_SIZE, "ip/mask/gw must be dotted quads\n");
       } else if ((uint32_t)a == 0 || (uint32_t)m == 0 || (uint32_t)g == 0) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "0.0.0.0 is not a usable address\n");
+        snprintf(respBuf, RESPBUF_SIZE, "0.0.0.0 is not a usable address\n");
       } else if (a == g) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "ip and gw must differ\n");
+        snprintf(respBuf, RESPBUF_SIZE, "ip and gw must differ\n");
       } else if (!contiguousMask(m)) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "mask must be contiguous, e.g. 255.255.255.0\n");
+        snprintf(respBuf, RESPBUF_SIZE, "mask must be contiguous, e.g. 255.255.255.0\n");
       } else if (((uint32_t)a & (uint32_t)m) != ((uint32_t)g & (uint32_t)m)) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "gw is not inside the ip/mask subnet\n");
+        snprintf(respBuf, RESPBUF_SIZE, "gw is not inside the ip/mask subnet\n");
       } else {
         netSave(ip, mask, gw);
-        snprintf(respBuf, sizeof(respBuf),
+        snprintf(respBuf, RESPBUF_SIZE,
                  "{\"ok\":true,\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\",\"ip_mode\":\"static\","
                  "\"reboot\":true}\n", ip, mask, gw);
         rebootAt = millis() + 800;
@@ -2729,20 +3166,20 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     const int n = atoi(eq ? eq + 1 : query);
     const uint8_t capNow = currentCap();
     if (n < 0 || n > 255) {
-      code = 400; snprintf(respBuf, sizeof(respBuf), "n=0..255\n");
+      code = 400; snprintf(respBuf, RESPBUF_SIZE, "n=0..255\n");
     } else if (n > capNow) {
       code = 400;
-      snprintf(respBuf, sizeof(respBuf), "bright exceeds cap %u, use /boost\n", (unsigned)capNow);
+      snprintf(respBuf, RESPBUF_SIZE, "bright exceeds cap %u, use /boost\n", (unsigned)capNow);
     } else {
       applyBrightness((uint8_t)n);
-      snprintf(respBuf, sizeof(respBuf), "bright=%d cap=%u\n", n, (unsigned)capNow);
+      snprintf(respBuf, RESPBUF_SIZE, "bright=%d cap=%u\n", n, (unsigned)capNow);
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/boost")) {
     char numStr[16];
     if (jsonField((const char *)reqBuf, "cancel", numStr, sizeof(numStr)) &&
         (!strcmp(numStr, "true") || !strcmp(numStr, "1"))) {
       boostRevert("cancelled");
-      snprintf(respBuf, sizeof(respBuf), "{\"ok\":true,\"cap\":%u,\"revert_in_s\":0}\n",
+      snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"cap\":%u,\"revert_in_s\":0}\n",
                (unsigned)brightCap);
     } else {
       uint32_t secs = jsonField((const char *)reqBuf, "seconds", numStr, sizeof(numStr))
@@ -2752,13 +3189,13 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       boostStart(secs, want);
       if (secs == 0) secs = 60;
       if (secs > 600) secs = 600;
-      snprintf(respBuf, sizeof(respBuf), "{\"ok\":true,\"cap\":%u,\"revert_in_s\":%u}\n",
+      snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"cap\":%u,\"revert_in_s\":%u}\n",
                (unsigned)currentCap(), (unsigned)secs);
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/notify")) {
     char text[512], colStr[16], bgStr[16], alStr[16], numStr[16];
     if (!jsonField((const char *)reqBuf, "text", text, sizeof(text))) {
-      code = 400; snprintf(respBuf, sizeof(respBuf), "通知内容不能为空（缺少 \"text\"）\n");
+      code = 400; snprintf(respBuf, RESPBUF_SIZE, "通知内容不能为空（缺少 \"text\"）\n");
     } else {
       const uint16_t colour = parseColourStr(jsonField((const char *)reqBuf, "color", colStr, sizeof(colStr)) ? colStr : "",
                                              dma_display->color565(255, 255, 255));
@@ -2775,7 +3212,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       if (jsonField((const char *)reqBuf, "size", numStr, sizeof(numStr))) nsz = atoi(numStr);
       if (nsz < 1 || nsz > 3) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "size must be 1..3\n");
+        snprintf(respBuf, RESPBUF_SIZE, "size must be 1..3\n");
       } else {
         scrollActive = false;
         vActive = false;
@@ -2784,7 +3221,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
         textHash = 2166136261u;
         if (dma_display) scanTextStats(text, dma_display->width(), 16 * nsz, 0, &miss, &lines, &clipped);
         const uint32_t len = queuePush(String(text), colour, bg, alignMode, hold, (uint8_t)nsz);
-        snprintf(respBuf, sizeof(respBuf),
+        snprintf(respBuf, RESPBUF_SIZE,
                  "{\"queued\":true,\"len\":%u,\"dropped\":%u,\"size\":%d,\"cols\":%d,"
                  "\"missing\":%u,\"clipped\":%s,\"lines\":%u,\"hash\":\"0x%08X\"}\n",
                  (unsigned)len, (unsigned)notesDropped, nsz,
@@ -2795,7 +3232,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
   } else if (!strcmp(method, "POST") && !strcmp(path, "/marquee")) {
     char text[512], colStr[16], numStr[16], loopStr[16];
     if (!jsonField((const char *)reqBuf, "text", text, sizeof(text))) {
-      code = 400; snprintf(respBuf, sizeof(respBuf), "通知内容不能为空（缺少 \"text\"）\n");
+      code = 400; snprintf(respBuf, RESPBUF_SIZE, "通知内容不能为空（缺少 \"text\"）\n");
     } else {
       const uint16_t colour = parseColourStr(jsonField((const char *)reqBuf, "color", colStr, sizeof(colStr)) ? colStr : "",
                                              dma_display->color565(255, 255, 255));
@@ -2818,7 +3255,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
         loop = !(!strcmp(loopStr, "false") || !strcmp(loopStr, "0"));
       marqSpeedPxSrc = pxSrc;
       startMarquee(String(text), colour, speedMs, loop);
-      snprintf(respBuf, sizeof(respBuf),
+      snprintf(respBuf, RESPBUF_SIZE,
                "{\"marquee\":true,\"speed_ms\":%u,\"speed_px\":%u,\"loop\":%s}\n",
                (unsigned)marqSpeedMs, (unsigned)marqSpeedPxSrc, marqLoop ? "true" : "false");
     }
@@ -2827,14 +3264,14 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     scrollActive = false; vActive = false;
     marqText = "";
     drawIdle();
-    snprintf(respBuf, sizeof(respBuf), "{\"ok\":true,\"mode\":\"idle\"}\n");
+    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"mode\":\"idle\"}\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/idle")) {
     char text[256], colStr[16];
     if (jsonField((const char *)reqBuf, "text", text, sizeof(text))) idleText = String(text);
     if (jsonField((const char *)reqBuf, "color", colStr, sizeof(colStr)))
       idleColour = parseColourStr(colStr, idleColour);
     if (mode == M_IDLE) drawIdle();
-    snprintf(respBuf, sizeof(respBuf), "{\"ok\":true,\"idle_len\":%u}\n", (unsigned)idleText.length());
+    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"idle_len\":%u}\n", (unsigned)idleText.length());
   } else if (!strcmp(method, "POST") && !strcmp(path, "/pixel")) {
     char style[16] = "photo", buff[16];
     qGetStr(query, "style", style, sizeof(style));
@@ -2850,7 +3287,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     else if (!strcmp(style, "mono")) { o.mono = true; o.levels = 2; o.dither = true; }
     else if (!strcmp(style, "duo")) { o.duo = true; o.levels = 2; o.dither = true; o.fg = duoFg; o.bg = duoBg; }
     else if (!strcmp(style, "raw")) { o.raw = true; o.blocks = 1; o.levels = 32; o.dither = false; }
-    else { code = 400; snprintf(respBuf, sizeof(respBuf), "bad style\n"); }
+    else { code = 400; snprintf(respBuf, RESPBUF_SIZE, "bad style\n"); }
     if (code == 200) {
       o.blocks = (uint8_t)qGetInt(query, "blocks", o.blocks);
       o.levels = (uint8_t)qGetInt(query, "levels", o.levels);
@@ -2869,13 +3306,13 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       const size_t need = (size_t)inW * inH * 2;
       if (got != need) {
         code = 400;
-        snprintf(respBuf, sizeof(respBuf), "图片字节数不对（%dx%d 需要 %u 字节，收到 %u）\n",
+        snprintf(respBuf, RESPBUF_SIZE, "图片字节数不对（%dx%d 需要 %u 字节，收到 %u）\n",
                  (unsigned)need, inW, inH, (unsigned)got);
       } else {
-        pixelFrame(reqBuf, inW, inH, o, respBuf, sizeof(respBuf), code);
+        pixelFrame(reqBuf, inW, inH, o, respBuf, RESPBUF_SIZE, code);
         if (code == 200) {
           /* rewrite the response with the full spec fields */
-          snprintf(respBuf, sizeof(respBuf),
+          snprintf(respBuf, RESPBUF_SIZE,
                    "{\"ok\":true,\"src\":\"%dx%d\",\"out\":\"%dx%d\",\"style\":\"%s\","
                    "\"blocks\":%u,\"levels\":%u,\"dither\":%s,\"fg\":\"#%06X\","
                    "\"bg\":\"#%06X\",\"hash\":\"0x%08X\"}\n",
@@ -2891,7 +3328,114 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       (void)haveSize;
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/text")) {
-    buildTextResponse((const char *)reqBuf, respBuf, sizeof(respBuf), code);
+    buildTextResponse((const char *)reqBuf, respBuf, RESPBUF_SIZE, code);
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/begin")) {
+    char numStr[16];
+    const int want = jsonField((const char *)reqBuf, "frames", numStr, sizeof(numStr)) ? atoi(numStr) : 0;
+    const int wantDelay = jsonField((const char *)reqBuf, "delay_ms", numStr, sizeof(numStr)) ? atoi(numStr) : 60;
+    if (want < 1) {
+      code = 400;
+      snprintf(respBuf, RESPBUF_SIZE,
+               "{\"ok\":false,\"err\":\"frames must be 1..%u\",\"max_frames\":%u}\n",
+               (unsigned)animMaxFramesPossible(), (unsigned)animMaxFramesPossible());
+    } else if (want > ANIM_MAX_FRAMES) {
+      code = 413;
+      snprintf(respBuf, RESPBUF_SIZE,
+               "{\"ok\":false,\"err\":\"frames>max_frames\",\"max_frames\":%u}\n",
+               (unsigned)animMaxFramesPossible());
+    } else if (want > (int)animMaxFramesPossible()) {
+      code = 413;
+      snprintf(respBuf, RESPBUF_SIZE,
+               "{\"ok\":false,\"err\":\"frames>max_frames\",\"max_frames\":%u,\"psram_free\":%u}\n",
+               (unsigned)animMaxFramesPossible(), (unsigned)ESP.getFreePsram());
+    } else {
+      /* The frame area is reserved once at boot (animReserve()); begin only picks a slice of it.
+       * Allocating megabytes here blocked loop() for 15 s and left the board unstable. */
+      if (!animBuf) animReserve();
+      if (!animBuf) {
+        code = 413;
+        snprintf(respBuf, RESPBUF_SIZE,
+                 "{\"ok\":false,\"err\":\"no frame area\",\"max_frames\":0,\"psram_free\":%u}\n",
+                 (unsigned)ESP.getFreePsram());
+      } else if (want > (int)animCap) {
+        code = 413;
+        snprintf(respBuf, RESPBUF_SIZE,
+                 "{\"ok\":false,\"err\":\"frames>max_frames\",\"max_frames\":%u}\n",
+                 (unsigned)animCap);
+      } else {
+        animPlaying = false;
+        animFrames = (uint16_t)want;
+        animDelayReq = (uint16_t)constrain(wantDelay, 20, 1000);
+        animDelayMs = animDelayReq < ANIM_MIN_DELAY_MS ? ANIM_MIN_DELAY_MS : animDelayReq;
+        animCur = 0;
+        Serial.printf("[ANIM] begin frames=%u delay=%u cap=%u\n", (unsigned)animFrames,
+                      (unsigned)animDelayMs, (unsigned)animCap);
+        snprintf(respBuf, RESPBUF_SIZE,
+                 "{\"ok\":true,\"frames\":%u,\"delay_ms\":%u,\"delay_req\":%u,\"fps_max\":%u,"
+                 "\"fps_req\":%u,\"max_frames\":%u,\"psram_free\":%u}\n",
+                 (unsigned)animFrames, (unsigned)animDelayMs, (unsigned)animDelayReq,
+                 (unsigned)(1000u / animDelayMs), (unsigned)(1000u / animDelayReq),
+                 (unsigned)animMaxFramesPossible(), (unsigned)ESP.getFreePsram());
+      }
+    }
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/frame")) {
+    const int idx = qGetInt(query, "i", -1);
+    if (!animBuf || idx < 0 || idx >= (int)animFrames) {
+      code = 400;
+      snprintf(respBuf, RESPBUF_SIZE,
+               "{\"ok\":false,\"err\":\"i out of range\",\"frames\":%u}\n", (unsigned)animFrames);
+    } else if (got != (size_t)ANIM_FRAME_BYTES || got != contentLength) {
+      code = 400;
+      snprintf(respBuf, RESPBUF_SIZE,
+               "{\"ok\":false,\"err\":\"need %u bytes, got %u\"}\n",
+               (unsigned)ANIM_FRAME_BYTES, (unsigned)got);
+    } else {
+      if (animStored != idx)
+        memcpy(animBuf + (size_t)idx * ANIM_FRAME_BYTES, reqBuf, ANIM_FRAME_BYTES);
+      /* upload path stays this small on purpose: no drawing, no AGC, no allocation - the panel is
+       * only touched by the /anim/play scheduler, so a 300-frame upload never competes with it. */
+      if ((idx % 25) == 0) Serial.printf("[ANIM] frame i=%d\n", idx);
+      snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"i\":%d}\n", idx);
+    }
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/play")) {
+    char loopStr[16];
+    if (!animBuf || !animFrames) {
+      code = 400;
+      snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":false,\"err\":\"no frames uploaded\"}\n");
+    } else {
+      animLoop = !(jsonField((const char *)reqBuf, "loop", loopStr, sizeof(loopStr)) &&
+                   (!strcmp(loopStr, "false") || !strcmp(loopStr, "0")));
+      animCur = 0;
+      animNextMs = millis();
+      animShown = 0;
+      animPlayStartMs = millis();
+      animElapsedMs = 0;
+      animPlaying = true;
+      mode = M_ANIM;
+      Serial.printf("[ANIM] play loop=%d frames=%u delay=%u\n", (int)animLoop,
+                    (unsigned)animFrames, (unsigned)animDelayMs);
+      snprintf(respBuf, RESPBUF_SIZE,
+               "{\"ok\":true,\"playing\":true,\"fps_max\":%u,\"fps_req\":%u,\"delay_ms\":%u}\n",
+               (unsigned)(1000u / animDelayMs), (unsigned)(1000u / animDelayReq), (unsigned)animDelayMs);
+    }
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/stop")) {
+    if (animPlaying) animElapsedMs = millis() - animPlayStartMs;
+    animPlaying = false;
+    Serial.printf("[ANIM] stop cur=%u frames=%u shown=%u elapsed=%ums\n", (unsigned)animCur,
+                  (unsigned)animFrames, (unsigned)animShown, (unsigned)animElapsedMs);
+    if (mode == M_ANIM) drawIdle();
+    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"playing\":false}\n");
+  } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/anim/status")) {
+    rtype = "application/json";
+    snprintf(respBuf, RESPBUF_SIZE,
+             "{\"frames\":%u,\"delay_ms\":%u,\"playing\":%s,\"cur\":%u,\"loop\":%s,"
+             "\"shown\":%u,\"elapsed_ms\":%u,\"fps_max\":%u,\"fps_hw\":%u,\"psram_free\":%u,"
+             "\"max_frames\":%u}\n",
+             (unsigned)animFrames, (unsigned)animDelayMs, animPlaying ? "true" : "false",
+             (unsigned)animCur, animLoop ? "true" : "false", (unsigned)animShown,
+             (unsigned)(animPlaying ? (millis() - animPlayStartMs) : animElapsedMs),
+             (unsigned)(1000u / animDelayMs), (unsigned)animFpsMax(),
+             (unsigned)ESP.getFreePsram(), (unsigned)animMaxFramesPossible());
   } else if (!strcmp(method, "POST") && !strcmp(path, "/image")) {
     size_t len = got;
     multipartPayload(ctype, reqBuf, len);
@@ -2899,15 +3443,15 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
                         (dma_display ? dma_display->height() : 64) * 2;
     if (len != need || got != contentLength) {
       code = 400;
-      snprintf(respBuf, sizeof(respBuf), "图片字节数不对（需要 %u 字节，收到 %u）\n", (unsigned)need, (unsigned)len);
+      snprintf(respBuf, RESPBUF_SIZE, "图片字节数不对（需要 %u 字节，收到 %u）\n", (unsigned)need, (unsigned)len);
     } else if (!applyImage(reqBuf, len)) {
-      code = 500; snprintf(respBuf, sizeof(respBuf), "draw failed\n");
+      code = 500; snprintf(respBuf, RESPBUF_SIZE, "draw failed\n");
     } else {
-      snprintf(respBuf, sizeof(respBuf), "ok %u\n", (unsigned)len);
+      snprintf(respBuf, RESPBUF_SIZE, "ok %u\n", (unsigned)len);
     }
   } else {
     code = 404;
-    snprintf(respBuf, sizeof(respBuf), "not found\n");
+    snprintf(respBuf, RESPBUF_SIZE, "not found\n");
   }
 
   const uint32_t tParse = micros();
@@ -2916,7 +3460,9 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
   const uint32_t tResp = micros();
   /* Anything still queued after the response means the framing was not what we assumed
    * (partial headers, extra bytes): closing now keeps the parser honest. */
-  const bool keepIt = keep && c.available() == 0;
+  /* One request per connection, advertised as such. Keeping sockets alive cost more in resets and
+   * starvation than the ~20 ms handshake it saved. */
+  const bool keepIt = false;
   if (!keepIt) closeConn(c);
   const uint32_t tClose = micros();
   static uint32_t lastLogMs = 0;
@@ -2942,8 +3488,11 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
  */
 static WiFiClient httpPark;
 static bool httpParkOn = false;
-static uint32_t httpParkAt = 0;
+static uint32_t httpParkAt = 0;        /* last activity on the parked socket */
+static uint32_t httpParkStart = 0;     /* when it was parked: hard cap 5 s */
 static uint8_t httpParkReqs = 0;
+static const uint32_t HTTP_PARK_IDLE_MS = 1000;   /* a keep-alive client may not hold the slot */
+static const uint32_t HTTP_PARK_MAX_MS = 5000;
 
 static WiFiClient tlsSockSlot;          /* stable storage: the TlsConn holds a reference */
 static TlsConn *tlsSlot = nullptr;
@@ -2978,13 +3527,31 @@ static bool waitFirstByte(C &c, uint32_t ms) {
 static void pollParkedHttp() {
   if (!httpParkOn) return;
   if (!httpPark.connected()) { httpParkClose(); return; }
+  /* Someone new is knocking: give the slot away at once instead of waiting for the parked
+   * client to speak again. This is what made every second request return 000. */
+  if (httpServer.hasClient()) {
+    Serial.println("[HTTP] new client, dropping parked");
+    httpParkClose();
+    return;
+  }
   if (httpPark.available() <= 0) {
-    if (millis() - httpParkAt > 2000) httpParkClose();   /* idle too long */
+    if (millis() - httpParkAt > HTTP_PARK_IDLE_MS) {
+      Serial.printf("[HTTP] evict idle=%ums\n", (unsigned)(millis() - httpParkAt));
+      httpParkClose();
+    } else if (millis() - httpParkStart > HTTP_PARK_MAX_MS) {
+      Serial.printf("[HTTP] evict age=%ums\n", (unsigned)(millis() - httpParkStart));
+      httpParkClose();
+    }
     return;
   }
   const int keep = httpServeOne(httpPark, false, micros());
-  if (keep && ++httpParkReqs < 50) httpParkAt = millis();
-  else httpParkClose();
+  if (keep && ++httpParkReqs < 50 && (millis() - httpParkStart) < HTTP_PARK_MAX_MS) {
+    httpParkAt = millis();
+  } else {
+    if (millis() - httpParkStart >= HTTP_PARK_MAX_MS)
+      Serial.printf("[HTTP] evict age=%ums\n", (unsigned)(millis() - httpParkStart));
+    httpParkClose();
+  }
 }
 
 static void pollParkedTls() {
@@ -3000,21 +3567,31 @@ static void pollParkedTls() {
 }
 
 static void httpPoll() {
-  if (httpParkOn) return;                 /* the parked socket owns the HTTP slot */
+  if (httpParkOn) {
+    /* a queued connection always wins over the parked one */
+    if (httpServer.hasClient()) {
+      Serial.println("[HTTP] new client, dropping parked");
+      httpParkClose();
+    } else {
+      return;                             /* parked socket still owns the slot */
+    }
+  }
   WiFiClient c = httpServer.available();
   if (!c) return;
   c.setTimeout(1500);
   c.setNoDelay(true);
   const uint32_t tAcc = micros();
-  if (!waitFirstByte(c, 100)) { closeConn(c); return; }
-  if (httpServeOne(c, false, tAcc)) {
-    httpPark = c;
-    httpParkOn = true;
-    httpParkAt = millis();
-    httpParkReqs = 1;
-  } else {
-    closeConn(c);
-  }
+  const int cfd = c.fd();
+  Serial.printf("[HTTP] accept fd=%d\n", cfd);
+  /* 100 ms was too short: a fresh WiFi connection often delivers its request bytes a little later,
+   * so we closed sockets the client had already written to - that is the 000/reset the client saw. */
+  if (!waitFirstByte(c, 1200)) { Serial.printf("[HTTP] done fd=%d (no request)\n", cfd); closeConn(c); return; }
+  const bool keep = httpServeOne(c, false, tAcc);
+  Serial.printf("[HTTP] done fd=%d keep=%d\n", cfd, keep ? 1 : 0);
+  /* keep-alive is answered in the headers, but the socket is closed right here: one parked socket
+   * would own the only accept slot and starve every other client. */
+  if (keep) Serial.println("[HTTP] keep-alive answered, closing (no park)");
+  closeConn(c);
 }
 
 static void httpsPoll() {
@@ -3033,15 +3610,10 @@ static void httpsPoll() {
   if (!t) { tlsSockSlot.stop(); return; }
   const uint32_t tAcc = micros();
   if (!t->attach()) { delete t; tlsSockSlot.stop(); return; }
-  if (httpServeOne(*t, true, tAcc)) {
-    tlsSlot = t;
-    tlsParkAt = millis();
-    tlsParkReqs = 1;
-  } else {
-    t->stop();
-    delete t;
-    tlsSockSlot.stop();
-  }
+  httpServeOne(*t, true, tAcc);
+  t->stop();
+  delete t;
+  tlsSockSlot.stop();
 }
 
 static void httpSetup() {
@@ -3452,6 +4024,13 @@ void setup() {
   if (brightness > currentCap()) applyBrightness(currentCap());
   wifiLoad();
   wifiStart();
+  if (!respAlloc()) Serial.println("[HTTP] respBuf allocation failed");
+  animReserve();                      /* one PSRAM block for GIF frames, never grown at runtime */
+  {
+    const size_t pageLen = strlen(INDEX_HTML);
+    Serial.printf("[HTTP] page %u B, respBuf %u B%s\n", (unsigned)pageLen, (unsigned)RESPBUF_SIZE,
+                  (pageLen + 512 > RESPBUF_SIZE) ? " -- TRUNCATED, raise RESPBUF_SIZE" : " (fits)");
+  }
   httpSetup();
   wifiStatus();
   drawIdle();
@@ -3488,6 +4067,29 @@ void loop() {
   httpPoll();
   httpsPoll();
   tickModes();
+
+  /* /anim playback: millis-based so a slow frame cannot make the animation drift */
+  if (animPlaying && (int32_t)(millis() - animNextMs) >= 0) {
+    const uint32_t tFrame = micros();
+    if (animShow(animCur)) {
+      animShown++;
+      animCostUsSum += micros() - tFrame;
+      if (++animCostCount > 200) { animCostUsSum /= 2; animCostCount /= 2; }
+    }
+    animCur++;
+    if (animCur >= animFrames) {
+      if (animLoop) {
+        animCur = 0;
+      } else {
+        animPlaying = false;
+        Serial.printf("[ANIM] finished frames=%u\n", (unsigned)animFrames);
+        drawIdle();
+      }
+    }
+    /* accumulate so a slow frame cannot make the animation drift; resync if we fell far behind */
+    animNextMs += animDelayMs;
+    if ((int32_t)(millis() - animNextMs) > 200) animNextMs = millis() + animDelayMs;
+  }
 
   /* Deferred reboot for /netip: the HTTP response must be out of the socket first. */
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {

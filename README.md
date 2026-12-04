@@ -1,6 +1,6 @@
-# P2.5 128×64 全彩面板（ESP32-S3 N16R8 / COM3）
+# P2.5 128×64 全彩面板（ESP32-S3 N16R8 / COM4）
 
-> 串口：**2026-11-30 起 CH340 枚举为 COM3**（旧记录里写 COM4）。USB 重插后编号可能再变，烧录前先 `pio device list` 确认，`platformio.ini` 的 `upload_port`/`monitor_port` 跟着改。
+> 串口：**设备固定在 COM4**（192.168.99.38 那块，`upload_port`/`monitor_port` 都是 COM4）。COM3 是另一块板（AP 模式），**禁止烧录**。USB 重插后编号若变，以 `pio device list` 里那个 CH340 且能访问 192.168.99.38 的为准。
 
 ## 0. 构建前必做
 
@@ -109,7 +109,7 @@ driver SHIFTREG | brightness 60 | min refresh 60 Hz | double buffer
   spiffs 后移到 `0x6D0000`（0x920000）。**烧写顺序**：
   ```bash
   pio run -t upload                                   # 先写 app + 分区表（含新 font 分区大小）
-  python -m esptool --chip esp32s3 --port COM3 --baud 921600 write_flash 0x610000 font.bin
+  python -m esptool --chip esp32s3 --port COM4 --baud 921600 write_flash 0x610000 font.bin
   ```
   （顺序反了也能跑，但必须先让分区表与新 font.bin 匹配，否则字模索引错位会显示随机笔画。）
 - 自检命令 `fontcheck <字符>`：串口打印该字的 unicode、GBK 码、槽位号，并把 16×16 点阵按 `#`/`.` 打成 16 行 ASCII art（不看屏也能核对字库）。
@@ -385,7 +385,8 @@ curl http://192.168.99.38/status
 
 命令行封装（stdlib，默认 1 次/秒、重试 3 次后停止）：
 `tools/push_notify.py --text … --colour … --hold-ms …`、`tools/push_marquee.py --text … --speed-px … [--no-loop|--stop]`、
-`tools/push_text.py --text …`、`tools/push_image.py --pattern gradient`。
+`tools/push_text.py --text …`、`tools/push_image.py --pattern gradient`、
+`tools/push_gif.py --in a.gif [--fit contain|cover|stretch] [--fps 16] [--max-frames 300] [--once]`（动图：`/anim/begin` → 逐帧 → `/anim/play`，`--stop` 只停播放）。
 
 常见错误：缺 `text` → `400 missing "text"`；body > 18 KB → `413 payload too large`；未知路径 → `404 not found`。
 通知/滚动/idle 改的是"内容层"，显示参数（10 MHz / phase1 / depth8 / latch8 / 双缓冲）与引脚不受影响。
@@ -438,7 +439,7 @@ curl http://192.168.99.38/status
 报成功/失败帧数、uptime 是否单调、`frame_mean/eff_bright/est_mA/heap/maxalloc/boost_left_s`，并抓 `[PWR]`/`[RST]` 串口行，结束时自动复原 `pwr 60` + `boost off`。
 
 ```
-python tools/powstress.py --frames 100 --budget 100 --port COM3   # 真实余量（AGC 关）
+python tools/powstress.py --frames 100 --budget 100 --port COM4   # 真实余量（AGC 关）
 python tools/powstress.py --frames 100 --budget 60                # 默认限流下的表现
 ```
 
@@ -575,6 +576,26 @@ pio run -t upload                                 # certs/cert.h 变了必须重
 curl -s http://<设备IP>/api | grep cert_san       # 确认 SAN 已包含新地址
 ```
 
+
+### 帧数上限与 PSRAM 带宽（实测结论）
+
+`/anim/begin` 的上限是 **50 帧（0.8 MB）**。上传路径只做一次 PSRAM 写入
+（`/anim/frame` 把 16 KB 直接读进帧槽，不经过 `reqBuf`），面板只在 `/anim/play` 时动；关键是**帧区在开机时一次性预留**，
+`begin` 只在该区域里切帧，不做运行时大块分配——之前 begin(100) 在运行时分配 1.6 MB 会阻塞 loop() **15 s**，
+这是当时上传中途断连/重启的根源。
+
+| 帧数 | 占用 | 实测 |
+|---|---|---|
+| **50** | 0.8 MB | begin 22.8 ms、上传 50/50 用 ~3.4 s（67 ms/帧）、播放 12.2 fps、播放中 `/status` 55/21/63 ms、全程无重启 —— **当前上限** |
+| 100 | 1.6 MB | begin 40 ms、上传 100/100 有时能过（7.0 s），但多次实测在播放/上传期间出现 **poweron 复位**（供电峰值），**已禁用** |
+| 200 / 300 | 3.3 / 4.9 MB | 未开放（`begin` 直接 413 `frames>max_frames`） |
+
+- `ANIM_MAX_FRAMES = 50`；`/anim/begin` 回 `max_frames` 与 `psram_free`，超限 413
+  `{"ok":false,"err":"frames>max_frames","max_frames":50}`；
+- `/status` 与 `/anim/status` 都带 `psram_free`；
+- 50 帧 @12 fps ≈ 4 秒动画。要放开到 100 帧以上，先做**供电改造**（粗线共地 + 面板输入端 1000 µF），
+  再验证更大预留池；否则只是把复位点往后推。
+
 ## 功耗与亮度
 
 ### 公式
@@ -698,10 +719,10 @@ RTC_NOINIT_ATTR static RtcCrumb crumb;
 
 ```bash
 pio run                 # 编译
-pio run -t upload       # 烧到 COM3（platformio.ini 里已固定 upload_port / monitor_port；旧记录写 COM4）
+pio run -t upload       # 烧到 COM4（platformio.ini 里已固定 upload_port / monitor_port）
 ```
 
-串口 115200。`tools/serial_capture.py COM3 20` 可硬复位并抓 20 s 日志，支持 `命令@秒` 定时发送。
+串口 115200。`tools/serial_capture.py COM4 20` 可硬复位并抓 20 s 日志，支持 `命令@秒` 定时发送。
 
 ## 附：串口命令
 

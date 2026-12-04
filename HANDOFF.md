@@ -19,7 +19,7 @@
 |---|---|
 | 主控 | ESP32-S3-N16R8（16 MB flash / 8 MB octal PSRAM） |
 | 面板 | P2.5-12864（128×64 px，1/32 扫描，HUB12 2×8 IDC） |
-| 串口 | CH340 USB 串口，**当前为 COM3**（历史文档里的 COM4 是旧编号） |
+| 串口 | CH340 USB 串口，**固定在 COM4**（COM3 是另一块板，禁止烧录） |
 | 供电 | 面板 5V 独立电源（PC 电源 5V/18A 转出）；ESP32 由电脑 USB 供电，两者共地 |
 
 接线（面板座子 ↔ ESP32）：
@@ -44,7 +44,7 @@ src/gbk_table.h     unicode → GBK 映射表（21791 对）
 src/gbk_table.h*    由 tools/gen_font.py 生成
 font.bin            GBK 16×16 点阵字库，770,112 B（126 lead × 190 trail × 32 B）
 partitions.csv      16 MB 分区表（font 数据分区 @0x610000, 0xC0000）
-platformio.ini      PlatformIO 工程（board=esp32-s3-devkitc-1, upload_port=COM3）
+platformio.ini      PlatformIO 工程（board=esp32-s3-devkitc-1, upload_port=COM4）
 certs/              自签证书（cert.pem 公开、key.pem/cert.h 私钥，见 §8）
 tools/              字库生成、图片转换、推送脚本、证书生成、压测、串口抓取
 docs/ACCEPTANCE.md  各阶段验收原始数据
@@ -59,10 +59,10 @@ bash tools/gen_cert.sh 192.168.99.38 p25.local
 
 # 编译烧录
 cd H:/PI/P25_Panel_Test
-pio run -t upload            # platformio.ini 里已是 COM3
+pio run -t upload            # platformio.ini 里已是 COM4
 
 # 单独烧字库（只需在改字库时）
-python -m esptool --chip esp32s3 --port COM3 --baud 921600 write_flash 0x610000 font.bin
+python -m esptool --chip esp32s3 --port COM4 --baud 921600 write_flash 0x610000 font.bin
 ```
 
 - 烧录后串口 115200 可看到 `[PIN]`、`[CFG]`、`[FONT] partition ok`、`[RST]` 等诊断行。
@@ -156,3 +156,5 @@ POST /netip               {"ip":"192.168.99.38"} 设静态 IP 并重启；{"mode
 - 硬件加固（粗地线、1000 µF、ESP32 同源供电）后解锁 255 真实亮度。
 - 行级翻页 / 多页轮播；emoji 位图；PNG 直传（需解码器）。
 - keep-alive 的 HTTP 侧扩展、多客户端并发压测。
+
+> 只对 COM4 烧录；COM3 是另一块板（AP 模式），不要用它。
