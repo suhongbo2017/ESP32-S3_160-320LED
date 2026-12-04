@@ -1652,6 +1652,17 @@ button:disabled{opacity:.45}
  <div class="hint">1:1=视窗内容直缩 128×64；photo/pixel 量化；duo 两色；mono 黑白。</div>
  <details class="adv" id="gbox"><summary>动图（GIF → 视窗构图 → 上传播放）</summary>
   <div class="row"><input type="file" id="gfile" accept="image/gif"></div>
+  <div class="row">
+   <label><input type="radio" name="gmode" value="cover" checked onchange="gSetMode('cover')">填满</label>
+   <label><input type="radio" name="gmode" value="contain" onchange="gSetMode('contain')">全高</label>
+   <label><input type="radio" name="gmode" value="stretch" onchange="gSetMode('stretch')">拉伸</label>
+  </div>
+  <div class="row">
+   <button class="gray" onclick="gSetRot(-90)">↺ 90°</button>
+   <button class="gray" onclick="gSetRot(180)">180°</button>
+   <button class="gray" onclick="gSetRot(90)">↻ 90°</button>
+   <button class="gray" onclick="gSetRot(0)">0°</button>
+  </div>
   <div id="gstage" hidden><canvas id="gsrc"></canvas></div>
   <div class="row">
    <button class="gray" onclick="gSetFit()">适应 (cover)</button>
@@ -2117,6 +2128,8 @@ const gDst=document.createElement('canvas'); gDst.width=GW; gDst.height=GH;
 const gDstCtx=gDst.getContext('2d',{willReadFrequently:true});
 let gAnim=null, gBusy=false, ggW=0, ggH=0;
 let gview={zoom:1,tx:0,ty:0};
+let gMode='cover', gRot=0, gSrcW=0, gSrcH=0;
+const gF0=document.createElement('canvas'), gF0x=gF0.getContext('2d',{willReadFrequently:true});
 const GMAXZOOM=3;
 
 function gSetBar(f,txt){
@@ -2253,11 +2266,62 @@ function gTo565(d){
   }
   return out;
 }
-/* crop -> 128x64 RGB565；所有帧共用同一 crop 才不会抖 */
-function gBakeFrame(src,c){
+/* 缩小：逐级减半到目标 2 倍以内再落最终尺寸，避免一次缩放糊边 */
+const gU=document.createElement('canvas'), gUx=gU.getContext('2d',{willReadFrequently:true});
+const gV=document.createElement('canvas'), gVx=gV.getContext('2d',{willReadFrequently:true});
+const gRotC=document.createElement('canvas'), gRotCtx=gRotC.getContext('2d',{willReadFrequently:true});
+function gShrink(src,sx,sy,sw,sh,dw,dh){
+  let a=gU, ax=gUx, aw=sw, ah=sh;
+  gU.width=sw; gU.height=sh;
+  ax.imageSmoothingEnabled=true; ax.imageSmoothingQuality='high';
+  ax.clearRect(0,0,sw,sh); ax.drawImage(src,sx,sy,sw,sh,0,0,sw,sh);
+  while(aw>=dw*2 && ah>=dh*2){
+    const nw=Math.max(dw,aw>>1), nh=Math.max(dh,ah>>1);
+    const b=(a===gU)?gV:gU, bx=(a===gU)?gVx:gUx;
+    b.width=nw; b.height=nh;
+    bx.imageSmoothingEnabled=true; bx.imageSmoothingQuality='high';
+    bx.clearRect(0,0,nw,nh); bx.drawImage(a,0,0,aw,ah,0,0,nw,nh);
+    a=b; ax=bx; aw=nw; ah=nh;
+  }
+  return {c:a,w:aw,h:ah};
+}
+/* 轻度锐化：3x3，系数和=1，不过冲 */
+function gSharpen(d){
+  const o=new Uint8ClampedArray(d), W=GW, H=GH;
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const i=(y*W+x)*4, l=x?i-4:i, r=x<W-1?i+4:i, u=y?i-W*4:i, dn=y<H-1?i+W*4:i;
+    for(let ch=0;ch<3;ch++)
+      o[i+ch]=1.2*d[i+ch]-0.05*(d[l+ch]+d[r+ch]+d[u+ch]+d[dn+ch]);
+  }
+  return o;
+}
+function gDestSize(w,h){
+  if(gMode==='stretch') return [GW,GH];
+  let dw=Math.round(GH*w/h), dh=GH;          /* 高度铺满 64 */
+  if(dw>GW){ dw=GW; dh=Math.round(GW*h/w); } /* 太宽就按宽收 */
+  return [Math.max(1,dw),Math.max(1,dh)];
+}
+/* 一帧 -> 128x64 RGB565：先按 gRot 旋转，再按 gMode 取景（cover 用 crop，其余按比例铺满并补黑边） */
+function gBakeFrame(src,crop){
+  let s=src, sw=gSrcW, sh=gSrcH;
+  if(gRot){
+    const rw=(gRot%180)?sh:sw, rh=(gRot%180)?sw:sh;
+    gRotC.width=rw; gRotC.height=rh;
+    gRotCtx.save(); gRotCtx.translate(rw/2,rh/2); gRotCtx.rotate(gRot*Math.PI/180);
+    gRotCtx.drawImage(src,-sw/2,-sh/2,sw,sh); gRotCtx.restore();
+    s=gRotC; sw=rw; sh=rh;
+  }
   gDstCtx.fillStyle='#000'; gDstCtx.fillRect(0,0,GW,GH);
-  gDstCtx.drawImage(src,c.x,c.y,c.w,c.h,0,0,GW,GH);
-  return gTo565(gDstCtx.getImageData(0,0,GW,GH).data);
+  gDstCtx.imageSmoothingEnabled=true; gDstCtx.imageSmoothingQuality='high';
+  if(gMode==='cover' && crop){
+    const r=gShrink(s,crop.x,crop.y,crop.w,crop.h,GW,GH);
+    gDstCtx.drawImage(r.c,0,0,r.w,r.h,0,0,GW,GH);
+  }else{
+    const d=gDestSize(sw,sh);
+    const r=gShrink(s,0,0,sw,sh,d[0],d[1]);
+    gDstCtx.drawImage(r.c,0,0,r.w,r.h,Math.round((GW-d[0])/2),Math.round((GH-d[1])/2),d[0],d[1]);
+  }
+  return gTo565(gSharpen(gDstCtx.getImageData(0,0,GW,GH).data));
 }
 function canImageDecoder(){
   return !!(window.ImageDecoder && ImageDecoder.isTypeSupported && ImageDecoder.isTypeSupported('image/gif'));
@@ -2327,14 +2391,52 @@ function computeGifCrop(){
   return {x:Math.max(0,Math.min(Math.round(x),ggW-cw)),
           y:Math.max(0,Math.min(Math.round(y),ggH-ch)), w:cw, h:ch};
 }
+function gDrawBase(){
+  gImg.width=ggW; gImg.height=ggH;
+  gImgCtx.clearRect(0,0,ggW,ggH);
+  gImgCtx.save(); gImgCtx.translate(ggW/2,ggH/2);
+  gImgCtx.rotate(gRot*Math.PI/180);
+  gImgCtx.drawImage(gF0,-gSrcW/2,-gSrcH/2,gSrcW,gSrcH);
+  gImgCtx.restore();
+}
+function gSetRot(d){
+  gRot=d===0?0:(gRot+d+360)%360;
+  if(!gAnim) return;
+  const odd=(gRot%180)!==0;
+  ggW=odd?gSrcH:gSrcW; ggH=odd?gSrcW:gSrcH;
+  gDrawBase(); gview={zoom:1,tx:0,ty:0}; gSetFit();
+}
+function gSetMode(m){
+  gMode=m;
+  if(!gAnim) return;
+  if(m==='cover'){ gDrawBase(); gview={zoom:1,tx:0,ty:0}; gSetFit(); }
+  else gApply();
+}
 function gApply(){
   if(!gAnim) return;
+  gAnim.uploaded=false; gBtn.textContent='上传播放';   /* 构图变了就得重传，不能只发 /anim/play */
+  if(gMode!=='cover'){                       /* 合成预览：直接烘一帧，等比铺满 2:1 视窗 */
+    const px=gBakeFrame(gF0,null), im=gImgCtx.createImageData(GW,GH), d=im.data;
+    for(let i=0,j=0;i<GW*GH;i++,j+=2){
+      const c=px[j]|(px[j+1]<<8);
+      d[i*4]=((c>>11)&31)*255/31; d[i*4+1]=((c>>5)&63)*255/63; d[i*4+2]=(c&31)*255/31; d[i*4+3]=255;
+    }
+    gImg.width=GW; gImg.height=GH; gImgCtx.putImageData(im,0,0);
+    gImg.style.width='100%'; gImg.style.height='100%'; gImg.style.transform='none';
+    gZoomEl.disabled=true;
+    const dd=gDestSize(ggW,ggH);
+    gCoordsEl.textContent='输出 128×64 ｜ 内容 '+dd[0]+'×'+dd[1]+' ｜ 左右各 '+
+      Math.round((GW-dd[0])/2)+' px 黑边'+(gRot?' ｜ 旋转 '+gRot+'°':'');
+    return;
+  }
+  gZoomEl.disabled=false;
   const s=gCover()*gview.zoom;
   gImg.style.width=ggW+'px'; gImg.style.height=ggH+'px';
   gImg.style.transform='translate('+gview.tx+'px,'+gview.ty+'px) scale('+s+')';
   const pct=Math.round(gview.zoom*100), c=computeGifCrop();
   gZoomEl.value=pct; gZoomV.textContent=pct+'%';
-  gCoordsEl.textContent='裁剪 x='+c.x+' y='+c.y+' w='+c.w+' h='+c.h+' ｜ '+pct+'%';
+  gCoordsEl.textContent='裁剪 x='+c.x+' y='+c.y+' w='+c.w+' h='+c.h+' ｜ '+pct+'%'+
+    (gRot?' ｜ 旋转 '+gRot+'°':'');
 }
 function gSetFit(){
   if(!gAnim) return;
@@ -2372,7 +2474,7 @@ function gZoomAt(mx,my,f){
 const gpts=new Map();
 let gLastMid=null, gLastDist=0;
 gStage.addEventListener('pointerdown',ev=>{
-  if(!gAnim) return;
+  if(!gAnim||gMode!=='cover') return;
   try{ gStage.setPointerCapture(ev.pointerId); }catch(_){}
   gpts.set(ev.pointerId,{x:ev.clientX,y:ev.clientY});
   if(gpts.size===2){ const [a,b]=[...gpts.values()];
@@ -2396,7 +2498,7 @@ gStage.addEventListener('pointermove',ev=>{
 const gEnd=ev=>{ gpts.delete(ev.pointerId); if(gpts.size<2){ gLastDist=0; gLastMid=null; } };
 ['pointerup','pointercancel','lostpointercapture'].forEach(n=>gStage.addEventListener(n,gEnd));
 gStage.addEventListener('wheel',ev=>{
-  if(!gAnim) return;
+  if(!gAnim||gMode!=='cover') return;
   ev.preventDefault();
   const r=gStage.getBoundingClientRect();
   gZoomAt(ev.clientX-r.left, ev.clientY-r.top, ev.deltaY<0?1.1:1/1.1);
@@ -2413,10 +2515,12 @@ async function gifLoad(file){
     const buf=await file.arrayBuffer();
     const t0=performance.now();
     const r=await gifPrepare(buf);
-    ggW=r.w; ggH=r.h;
-    gImg.width=ggW; gImg.height=ggH;
-    gImgCtx.clearRect(0,0,ggW,ggH); gImgCtx.drawImage(gTmp,0,0);
-    gAnim={buf:buf, w:ggW, h:ggH, total:r.total, delay:r.delay, count:0, uploaded:false, ms:0};
+    gSrcW=r.w; gSrcH=r.h;
+    gF0.width=gSrcW; gF0.height=gSrcH;
+    gF0x.clearRect(0,0,gSrcW,gSrcH); gF0x.drawImage(gTmp,0,0);
+    gRot=0; gMode='cover'; ggW=gSrcW; ggH=gSrcH;
+    gDrawBase();
+    gAnim={buf:buf, w:gSrcW, h:gSrcH, total:r.total, delay:r.delay, count:0, uploaded:false, ms:0};
     gAnim.ms=Math.round(performance.now()-t0);
     gStage.hidden=false; gStage.classList.add('on'); gBox.open=true;
     gview={zoom:1,tx:0,ty:0};
@@ -2492,7 +2596,7 @@ async function gifPlay(){
     }
     if(!b.ok){ const why=gFailReason(b); show(why,false); gSetMsg('begin 失败：'+why,false); gSetBar(0); return; }
     gSetBar(0,'0/'+n+' 帧');
-    const baked=await gifBake(gAnim.buf,n,computeGifCrop());       /* 所有帧共用同一个 crop */
+    const baked=await gifBake(gAnim.buf,n,gMode==='cover'?computeGifCrop():null);
     for(let i=0;i<baked.length;i++){
       const ctrl=new AbortController(), to=setTimeout(()=>ctrl.abort(),8000);
       let r;
