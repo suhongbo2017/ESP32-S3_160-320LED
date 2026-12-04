@@ -1514,8 +1514,14 @@ static void jsonStatus(char *out, size_t outLen) {
 
 static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="zh"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>P2.5 128x64</title><style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;padding:6px;background:#111;color:#eee;
+<title>P2.5 128x64</title><style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;padding:50px 6px 6px;background:#111;color:#eee;
  font-size:13px;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden}
+#gbar{position:fixed;top:0;left:0;right:0;z-index:60;height:44px;box-sizing:border-box;padding:3px 6px;
+ background:#0d0d0d;border-bottom:1px solid #2a2a2a;display:flex;flex-direction:column;gap:2px}
+#gbar .r{display:flex;align-items:center;gap:6px;min-width:0;height:18px}
+#gbar input[type=range]{flex:1;min-width:50px;height:14px;margin:0}
+#gbar button{padding:0 6px;font-size:11px;height:18px}
+#gstat{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ad;font-size:10px}
 header{flex:0 0 auto;position:sticky;top:0;z-index:10;background:#111;border-bottom:1px solid #222}
 main{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:6px 2px 2px}
 footer{flex:0 0 auto;font-size:11px;color:#777;padding-top:2px}
@@ -1567,6 +1573,16 @@ details.adv summary{font-size:12px;color:#9ad;cursor:pointer;padding:5px 0}
 #gprog i{display:block;height:100%;width:0;background:#2d7ef7;transition:width .1s linear}
 button:disabled{opacity:.45}
 </style></head><body>
+<div id="gbar">
+ <div class="r">
+  <input type="range" id="br" min="0" max="128" value="60" oninput="setBright(this.value)" onchange="setBright(this.value)">
+  <span class="small">亮度 <b id="brv">60</b>/<span id="brcap">128</span></span>
+  <button class="gray" id="bboost" onclick="boost()">提升</button>
+  <button class="gray" onclick="clearScreen()">黑屏</button>
+  <button class="gray" onclick="stopAll()">停止</button>
+ </div>
+ <div class="r"><span class="small" id="gstat">—</span><span class="small" id="eff">≈-- A</span></div>
+</div>
 <header id="top">
  <div class="row1"><h1>P2.5 128x64 <span id="pb" class="small">build __BUILD__</span></h1>
   <nav><a id="n-text" href="/">文字</a><a id="n-image" href="/image.html">图片</a></nav></div>
@@ -1574,9 +1590,7 @@ button:disabled{opacity:.45}
   <button onclick="send()">发送文本</button>
   <button onclick="notify()">发送通知</button>
   <button onclick="marquee()">开始滚动</button>
-  <button class="gray" onclick="stopAll()">停止</button>
   <button class="gray" onclick="setIdle()">设置 idle</button>
-  <button class="gray" onclick="clearScreen()">清屏</button>
  </div>
  <div class="acts c2 hide" id="act-image">
   <button id="bsend" onclick="sendImage()">发送视窗内容 → 128x64</button>
@@ -1605,11 +1619,6 @@ button:disabled{opacity:.45}
  <div class="grid2">
   <label>颜色 <input type="color" id="col" value="#ffffff"></label>
   <label>对齐 <select id="align"><option value="left">左</option><option value="center" selected>中</option><option value="right">右</option></select></label>
-  <label>亮度 <input type="range" id="br" min="0" max="128" value="60" oninput="setBright(this.value)" onchange="setBright(this.value)"><span id="brv">60</span></label>
- </div>
- <div class="grid2">
-  <label><span id="eff">预计 ≈-- A</span></label>
-  <label><button class="gray" id="bboost" onclick="boost()">临时提升 60s</button></label>
  </div>
  <details class="adv"><summary>高级：行距 / 最多行 / 横向滚动 / idle 画面</summary>
   <div class="grid2">
@@ -1861,9 +1870,13 @@ async function powerTick(){
     if(document.activeElement!==br && j.bright!==undefined && +br.value!==j.bright){
       br.value=j.bright; document.getElementById('brv').textContent=j.bright;
     }
-    document.getElementById('eff').textContent=ampText(j.est_mA)+'（画面 mean='+j.frame_mean+' eff='+j.eff_bright+'）';
+    document.getElementById('eff').textContent=ampText(j.est_mA);
+    document.getElementById('brcap').textContent=capNow;
+    document.getElementById('gstat').textContent=
+      (j.ip||'—')+' · '+(j.build||'')+' · '+(j.rssi?j.rssi+'dBm':'—')+
+      ' · Q'+j.queue+' · '+(j.mode==='anim'?'动图':j.mode==='marquee'?'滚动':j.mode==='notify'?'通知':'待机');
     const bb=document.getElementById('bboost');
-    bb.textContent = boostLeft>0 ? ('提升中 '+boostLeft+'s') : '临时提升 60s';
+    bb.textContent = boostLeft>0 ? ('提升中 '+boostLeft+'s') : '提升';
     if(boostLeft>0){ bb.disabled=true; }
     else { bb.disabled=false; if(boostTimer){ clearInterval(boostTimer); boostTimer=null; } }
   }catch(_){}
