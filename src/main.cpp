@@ -23,6 +23,8 @@
 #include <Arduino.h>
 #include <strings.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
+#include <esp_wifi.h>
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <esp_partition.h>
@@ -1161,9 +1163,25 @@ static void wifiStatus() {
                 sta_ssid.length() ? sta_ssid.c_str() : "(none)");
 }
 
+/* Keep the radio out of power save for good: WiFi.setSleep() is a no-op until the interface is up,
+ * and the driver re-enables default DTIM sleep after a reconnect, which is what made the first
+ * request after an idle minute take 2-6 s (a ping woke it in 29 ms). */
+static void wifiPsOff(const char *why) {
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  WiFi.setSleep(false);
+  Serial.printf("[WIFI] ps=NONE (%s) getSleep=%d\n", why, (int)WiFi.getSleep());
+}
+
 static void wifiStart() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  WiFi.onEvent([](WiFiEvent_t e) {
+    if (e == ARDUINO_EVENT_WIFI_STA_CONNECTED) wifiPsOff("sta-connected");
+    else if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) wifiPsOff("got-ip");
+  }, ARDUINO_EVENT_WIFI_STA_CONNECTED);
+  WiFi.onEvent([](WiFiEvent_t e) {
+    if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) wifiPsOff("got-ip");
+  }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   /* WiFi.config() has to run before begin(), otherwise the DHCP lease wins. Only when the user
    * opted in: out of the box the board still takes a DHCP address. */
   if (ip_static) {
@@ -1187,7 +1205,7 @@ static void wifiStart() {
     ap_mode = false;
     /* must be called after the link is up: before begin() this is silently ignored and the modem
      * stays in DTIM sleep, which costs 100-500 ms per TCP packet */
-    WiFi.setSleep(false);
+    wifiPsOff("link-up");
     Serial.printf("[WIFI] STA connected ssid=%s ip=%s (%s) rssi=%d sleep=%d\n", sta_ssid.c_str(),
                   WiFi.localIP().toString().c_str(), ip_static ? "static" : "dhcp", WiFi.RSSI(),
                   (int)WiFi.getSleep());
@@ -1475,7 +1493,7 @@ static void jsonStatus(char *out, size_t outLen) {
            "\"frame_mean\":%u,\"eff_bright\":%u,\"agc_budget\":%u,\"cap\":%u,"
            "\"boost_left_s\":%u,\"est_mA\":%u,\"i_full_mA\":%u,"
            "\"marq_x\":%d,\"marq_speed_ms\":%u,\"marq_total\":%d,"
-           "\"frame_hash\":\"0x%08X\",\"psram_free\":%u,\"build\":\"%s\"}",
+           "\"frame_hash\":\"0x%08X\",\"psram_free\":%u,\"sleep\":%d,\"build\":\"%s\"}",
            net, ip.c_str(), ip_static ? "static" : "dhcp",
            sta_ssid.length() ? sta_ssid.c_str() : "",
            (ap_mode || WiFi.status() != WL_CONNECTED) ? 0 : WiFi.RSSI(),
@@ -1489,7 +1507,7 @@ static void jsonStatus(char *out, size_t outLen) {
            (unsigned)(boostUntil ? ((int32_t)(boostUntil - millis()) > 0
                                         ? (boostUntil - millis() + 999) / 1000 : 0) : 0),
            (unsigned)estmA, (unsigned)iFullmA, (int)marqX, (unsigned)marqSpeedMs, (int)marqTotal,
-           (unsigned)frameHash, (unsigned)ESP.getFreePsram(), PAGE_BUILD);
+           (unsigned)frameHash, (unsigned)ESP.getFreePsram(), (int)WiFi.getSleep(), PAGE_BUILD);
 }
 
 /* ------------------------- minimal HTTP server + page ------------------------- */
@@ -1528,11 +1546,11 @@ label{font-size:12px;display:flex;align-items:center;gap:4px}
 #st.ok{color:#4ade80}#st.err{color:#f87171}
 details.adv{margin:6px 0;border:1px solid #333;border-radius:6px;padding:0 7px}
 details.adv summary{font-size:12px;color:#9ad;cursor:pointer;padding:5px 0}
-#stage{position:relative;box-sizing:border-box;width:min(100%,60vh);aspect-ratio:2/1;max-height:none;margin:0 auto;overflow:hidden;background:#000;
+#stage,#gstage{position:relative;box-sizing:border-box;width:min(100%,60vh);aspect-ratio:2/1;max-height:none;margin:0 auto;overflow:hidden;background:#000;
  box-shadow:inset 0 0 0 2px #2d7ef7;border-radius:8px;touch-action:none;overscroll-behavior:contain;user-select:none;
- display:none}                    /* nothing (no stage, no handles) before a file is picked */
-#stage.on{display:block}            /* .on + removing the hidden attribute are both applied */
-#src{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;pointer-events:none}
+ display:none}                    /* nothing before a file is picked; #gstage is the GIF 2:1 preview */
+#stage.on,#gstage.on{display:block}
+#src,#gsrc{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;pointer-events:none}
 #grid{position:absolute;inset:0;pointer-events:none;
  background-image:linear-gradient(to right,rgba(255,255,255,.18) 1px,transparent 1px),
                   linear-gradient(to bottom,rgba(255,255,255,.18) 1px,transparent 1px);
@@ -1632,18 +1650,24 @@ button:disabled{opacity:.45}
  </details>
  <div class="row"><canvas id="prev" width="128" height="64"></canvas></div>
  <div class="hint">1:1=视窗内容直缩 128×64；photo/pixel 量化；duo 两色；mono 黑白。</div>
- <details class="adv" id="gbox"><summary>动图（GIF → 上传播放）</summary>
-  <div class="row"><input type="file" id="gfile" accept="image/gif">
-   <label>适配 <select id="gfit"><option value="cover" selected>cover</option><option value="contain">contain</option><option value="stretch">stretch</option></select></label>
+ <details class="adv" id="gbox"><summary>动图（GIF → 视窗构图 → 上传播放）</summary>
+  <div class="row"><input type="file" id="gfile" accept="image/gif"></div>
+  <div id="gstage" hidden><canvas id="gsrc"></canvas></div>
+  <div class="row">
+   <button class="gray" onclick="gSetFit()">适应 (cover)</button>
+   <button class="gray" onclick="gSetOneToOne()">原图 1:1</button>
+   <button class="gray" onclick="gSetZoom(100)">重置</button>
   </div>
-  <div class="small" id="ginfo">未选 GIF</div>
-  <div class="row" style="gap:4px">
+  <div class="row"><label>缩放 <input type="range" id="gzoom" min="100" max="300" value="100" oninput="gSetZoom(this.value)"><span class="small" id="gzoomv">100%</span></label></div>
+  <div class="row">
    <button id="bgif" onclick="gifPlay()">上传播放</button>
    <button class="gray" id="bgifstop" onclick="gifStop()">停止</button>
   </div>
   <div id="gprog"><i></i></div>
+  <div class="small" id="gcoords">—</div>
+  <div class="small" id="ginfo">未选 GIF</div>
   <div class="hint" id="gmsg">128×64 RGB565 · 每帧 16384 B</div>
-  <div class="small" id="gcap">设备上限 <b id="gcapN">100</b> 帧</div>
+  <div class="small" id="gcap">设备上限 <b id="gcapN">–</b> 帧</div>
  </details>
 </section>
 </main>
@@ -2078,15 +2102,22 @@ function cropCheck(){
 }
 window.addEventListener('resize',()=>{ if(img.naturalWidth){ redraw(); cropCheck(); layoutCheck(); } });
 /* ---------------- 动图：浏览器解码 GIF → 128x64 RGB565 → /anim 上传播放 ---------------- */
-const GW=128, GH=64, FRAME_B=GW*GH*2, HARD=300;   /* HARD: 浏览器端最多解码多少帧（只为内存兜底） */
+const GW=128, GH=64, FRAME_B=GW*GH*2, HARD=300;   /* HARD 仅作安全上限：实际只解码 min(总帧数, GMAX) */
 let GMAX=100;                                      /* 设备上限：/anim/status 的 max_frames；拿不到时兜底 100 */
-const gFile=document.getElementById('gfile'), gFit=document.getElementById('gfit'),
+const gFile=document.getElementById('gfile'),
       gInfo=document.getElementById('ginfo'), gMsg=document.getElementById('gmsg'),
       gBar=document.querySelector('#gprog i'), gBtn=document.getElementById('bgif');
-const gSrc=document.createElement('canvas'), gSrcCtx=gSrc.getContext('2d',{willReadFrequently:true});
+const gBox=document.getElementById('gbox');
+const gStage=document.getElementById('gstage'), gImg=document.getElementById('gsrc'),
+      gImgCtx=gImg.getContext('2d',{willReadFrequently:true});
+const gZoomEl=document.getElementById('gzoom'), gZoomV=document.getElementById('gzoomv'),
+      gCoordsEl=document.getElementById('gcoords');
+const gTmp=document.createElement('canvas'), gTmpCtx=gTmp.getContext('2d',{willReadFrequently:true});
 const gDst=document.createElement('canvas'); gDst.width=GW; gDst.height=GH;
 const gDstCtx=gDst.getContext('2d',{willReadFrequently:true});
-let gAnim=null, gBusy=false;
+let gAnim=null, gBusy=false, ggW=0, ggH=0;
+let gview={zoom:1,tx:0,ty:0};
+const GMAXZOOM=3;
 
 function gSetBar(f,txt){
   gBar.style.width=Math.round(f*100)+'%';
@@ -2132,7 +2163,7 @@ function gifLZW(min,src,npix){
   }
   return out;
 }
-function gifParse(buf){
+function gifParse(buf,cap,sink){
   const u=new Uint8Array(buf);
   if(u.length<14) throw new Error('不是 GIF（文件过短）');
   const h=String.fromCharCode(u[0],u[1],u[2],u[3],u[4],u[5]);
@@ -2143,7 +2174,8 @@ function gifParse(buf){
   if(pk&0x80){ const n=2<<(pk&7); if(p+n*3>u.length) throw new Error('GIF 调色板截断'); gpal=u.subarray(p,p+n*3); p+=n*3; }
   const px=new Uint8ClampedArray(sw*sh*4);
   const frames=[];
-  let delay=100, trans=-1, disposal=0, prevRect=null, prevDisp=0, backup=null;
+  let nimg=0, delay=100, trans=-1, disposal=0, prevRect=null, prevDisp=0, backup=null;
+  cap=cap||HARD;
   const blocks=()=>{
     const parts=[]; let len;
     while(p<u.length && (len=u[p++])!==0){
@@ -2205,16 +2237,13 @@ function gifParse(buf){
         px[q]=pal[po]; px[q+1]=pal[po+1]; px[q+2]=pal[po+2]; px[q+3]=255;
       }
     }
-    frames.push({rgba:px.slice(), delay:delay>0?delay:100});
+    if(sink) sink(px, sw, sh, delay>0?delay:100);
+    else if(frames.length<cap) frames.push({rgba:px.slice(), delay:delay>0?delay:100});
+    nimg++;
     prevRect={x:ix,y:iy,w:iw,h:ih}; prevDisp=disposal;
     disposal=0; trans=-1; delay=100;
   }
-  return {w:sw,h:sh,frames:frames};
-}
-function gFitRect(sw,sh,fit){
-  if(fit==='stretch') return [0,0,GW,GH];
-  const s=(fit==='contain')?Math.min(GW/sw,GH/sh):Math.max(GW/sw,GH/sh);
-  return [(GW-sw*s)/2,(GH-sh*s)/2,sw*s,sh*s];
+  return {w:sw,h:sh,frames:frames,total:nimg};
 }
 function gTo565(d){
   const out=new Uint8Array(FRAME_B);
@@ -2224,69 +2253,175 @@ function gTo565(d){
   }
   return out;
 }
-function gRasterize(sw,sh,fit){
+/* crop -> 128x64 RGB565；所有帧共用同一 crop 才不会抖 */
+function gBakeFrame(src,c){
   gDstCtx.fillStyle='#000'; gDstCtx.fillRect(0,0,GW,GH);
-  const r=gFitRect(sw,sh,fit);
-  gDstCtx.drawImage(gSrc,r[0],r[1],r[2],r[3]);
+  gDstCtx.drawImage(src,c.x,c.y,c.w,c.h,0,0,GW,GH);
   return gTo565(gDstCtx.getImageData(0,0,GW,GH).data);
 }
-function gModeDelay(delays){
-  const m={}; let best=delays[0]||100, bn=0;
-  for(let i=0;i<delays.length;i++){ const d=delays[i]||100; m[d]=(m[d]||0)+1; if(m[d]>bn){ bn=m[d]; best=d; } }
-  return Math.max(10,Math.min(1000,best));
+function canImageDecoder(){
+  return !!(window.ImageDecoder && ImageDecoder.isTypeSupported && ImageDecoder.isTypeSupported('image/gif'));
 }
-
-async function gifDecodeAll(buf,fit){
-  const frames=[], delays=[];
-  if(window.ImageDecoder && ImageDecoder.isTypeSupported && ImageDecoder.isTypeSupported('image/gif')){
+/* 第一遍：帧数/首帧/延迟，不烘数据 */
+async function gifPrepare(buf){
+  if(canImageDecoder()){
     const dec=new ImageDecoder({data:new Uint8Array(buf),type:'image/gif'});
     try{
       await dec.tracks.ready;
       const total=dec.tracks.selectedTrack.frameCount;
-      const cnt=Math.min(total,HARD);
-      for(let i=0;i<cnt;i++){
-        const res=await dec.decode({frameIndex:i});
-        const im=res.image;
-        const d=Math.round((im.duration||100000)/1000);
-        gSrc.width=im.displayWidth; gSrc.height=im.displayHeight;
-        gSrcCtx.clearRect(0,0,gSrc.width,gSrc.height);
-        gSrcCtx.drawImage(im,0,0);
-        frames.push(gRasterize(gSrc.width,gSrc.height,fit));
-        delays.push(d||100);
-        im.close();
-      }
-      return {frames:frames,delays:delays,total:total,src:'ImageDecoder'};
+      const {image}=await dec.decode({frameIndex:0});
+      const w=image.displayWidth, h=image.displayHeight;
+      const d=Math.round((image.duration||100000)/1000)||100;
+      gTmp.width=w; gTmp.height=h; gTmpCtx.clearRect(0,0,w,h); gTmpCtx.drawImage(image,0,0);
+      image.close();
+      return {w:w,h:h,total:total,delay:d};
     } finally { if(dec.close) dec.close(); }
   }
-  const g=gifParse(buf);
-  const cnt=Math.min(g.frames.length,HARD);
-  for(let i=0;i<cnt;i++){
-    const f=g.frames[i];
-    gSrc.width=g.w; gSrc.height=g.h;
-    gSrcCtx.putImageData(new ImageData(f.rgba,g.w,g.h),0,0);
-    frames.push(gRasterize(g.w,g.h,fit));
-    delays.push(f.delay||100);
-  }
-  return {frames:frames,delays:delays,total:g.frames.length,src:'内置解码'};
+  const g=gifParse(buf,1);
+  if(!g.frames.length) throw new Error('GIF 里没有可显示的帧');
+  gTmp.width=g.w; gTmp.height=g.h; gTmpCtx.putImageData(new ImageData(g.frames[0].rgba,g.w,g.h),0,0);
+  return {w:g.w,h:g.h,total:g.total,delay:g.frames[0].delay||100};
 }
+/* 第二遍：按 crop 烘前 n 帧 */
+async function gifBake(buf,n,crop){
+  const out=[];
+  if(canImageDecoder()){
+    const dec=new ImageDecoder({data:new Uint8Array(buf),type:'image/gif'});
+    try{
+      await dec.tracks.ready;
+      const cnt=Math.min(dec.tracks.selectedTrack.frameCount,n);
+      for(let i=0;i<cnt;i++){
+        const {image}=await dec.decode({frameIndex:i});
+        try{ out.push(gBakeFrame(image,crop)); } finally { image.close(); }
+      }
+      return out;
+    } finally { if(dec.close) dec.close(); }
+  }
+  gifParse(buf,n,(px,w,h)=>{
+    gTmp.width=w; gTmp.height=h;
+    gTmpCtx.putImageData(new ImageData(px,w,h),0,0);
+    out.push(gBakeFrame(gTmp,crop));
+  });
+  return out;
+}
+
+/* 2:1 GIF 预览视窗：同图片页的 translate/scale + cover clamp */
+function gStageSize(){ const r=gStage.getBoundingClientRect(); return {w:r.width,h:r.height}; }
+function gCover(){ const {w,h}=gStageSize(); return Math.max(w/ggW,h/ggH); }
+function gClamp(){
+  if(gview.zoom<1) gview.zoom=1;
+  if(gview.zoom>GMAXZOOM) gview.zoom=GMAXZOOM;
+  const {w,h}=gStageSize(), s=gCover()*gview.zoom;
+  const dw=ggW*s, dh=ggH*s, minX=Math.min(0,w-dw), minY=Math.min(0,h-dh);
+  if(gview.tx>0) gview.tx=0;
+  if(gview.ty>0) gview.ty=0;
+  if(gview.tx<minX) gview.tx=minX;
+  if(gview.ty<minY) gview.ty=minY;
+}
+/* 同 computeCrop：偶数宽、h=w/2 */
+function computeGifCrop(){
+  const {w,h}=gStageSize(), s=gCover()*gview.zoom;
+  const cw=Math.max(2,2*Math.round((w/s)/2)), ch=cw/2;
+  let x=Math.max(0,Math.min(-gview.tx/s,ggW-cw));
+  let y=Math.max(0,Math.min(-gview.ty/s,ggH-ch));
+  return {x:Math.max(0,Math.min(Math.round(x),ggW-cw)),
+          y:Math.max(0,Math.min(Math.round(y),ggH-ch)), w:cw, h:ch};
+}
+function gApply(){
+  if(!gAnim) return;
+  const s=gCover()*gview.zoom;
+  gImg.style.width=ggW+'px'; gImg.style.height=ggH+'px';
+  gImg.style.transform='translate('+gview.tx+'px,'+gview.ty+'px) scale('+s+')';
+  const pct=Math.round(gview.zoom*100), c=computeGifCrop();
+  gZoomEl.value=pct; gZoomV.textContent=pct+'%';
+  gCoordsEl.textContent='裁剪 x='+c.x+' y='+c.y+' w='+c.w+' h='+c.h+' ｜ '+pct+'%';
+}
+function gSetFit(){
+  if(!gAnim) return;
+  const {w,h}=gStageSize(), s=gCover();
+  gview={zoom:1,tx:(w-ggW*s)/2,ty:(h-ggH*s)/2};
+  gClamp(); gApply();
+}
+function gSetOneToOne(){
+  if(!gAnim) return;
+  const s0=gCover();
+  gview.zoom=Math.min(GMAXZOOM,Math.max(1,1/s0));
+  const {w,h}=gStageSize(), s=s0*gview.zoom;
+  gview.tx=(w-ggW*s)/2; gview.ty=(h-ggH*s)/2;
+  gClamp(); gApply();
+}
+function gSetZoom(v){
+  if(!gAnim) return;
+  const {w,h}=gStageSize(), s0=gCover();
+  const c=computeGifCrop();
+  const nz=Math.max(1,Math.min(GMAXZOOM,v/100));
+  const ns=s0*nz, cx=c.x+c.w/2, cy=c.y+c.h/2;
+  gview.zoom=nz;
+  gview.tx=w/2-cx*ns; gview.ty=h/2-cy*ns;
+  gClamp(); gApply();
+}
+function gZoomAt(mx,my,f){
+  const old=gCover()*gview.zoom;
+  const nz=Math.max(1,Math.min(GMAXZOOM,gview.zoom*f));
+  const ns=gCover()*nz;
+  if(ns===old){ gClamp(); gApply(); return; }
+  const sx=(mx-gview.tx)/old, sy=(my-gview.ty)/old;
+  gview.zoom=nz; gview.tx=mx-sx*ns; gview.ty=my-sy*ns;
+  gClamp(); gApply();
+}
+const gpts=new Map();
+let gLastMid=null, gLastDist=0;
+gStage.addEventListener('pointerdown',ev=>{
+  if(!gAnim) return;
+  try{ gStage.setPointerCapture(ev.pointerId); }catch(_){}
+  gpts.set(ev.pointerId,{x:ev.clientX,y:ev.clientY});
+  if(gpts.size===2){ const [a,b]=[...gpts.values()];
+    gLastDist=Math.hypot(a.x-b.x,a.y-b.y); gLastMid={x:(a.x+b.x)/2,y:(a.y+b.y)/2}; }
+});
+gStage.addEventListener('pointermove',ev=>{
+  if(!gpts.has(ev.pointerId)) return;
+  const p0=gpts.get(ev.pointerId); gpts.set(ev.pointerId,{x:ev.clientX,y:ev.clientY});
+  if(gpts.size===1){ gview.tx+=ev.clientX-p0.x; gview.ty+=ev.clientY-p0.y; gClamp(); gApply(); }
+  else if(gpts.size===2){
+    const [a,b]=[...gpts.values()], dist=Math.hypot(a.x-b.x,a.y-b.y),
+          mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+    if(gLastDist>0){
+      const r=gStage.getBoundingClientRect();
+      gZoomAt(mid.x-r.left, mid.y-r.top, dist/gLastDist);
+      gview.tx+=mid.x-gLastMid.x; gview.ty+=mid.y-gLastMid.y; gClamp(); gApply();
+    }
+    gLastDist=dist; gLastMid=mid;
+  }
+});
+const gEnd=ev=>{ gpts.delete(ev.pointerId); if(gpts.size<2){ gLastDist=0; gLastMid=null; } };
+['pointerup','pointercancel','lostpointercapture'].forEach(n=>gStage.addEventListener(n,gEnd));
+gStage.addEventListener('wheel',ev=>{
+  if(!gAnim) return;
+  ev.preventDefault();
+  const r=gStage.getBoundingClientRect();
+  gZoomAt(ev.clientX-r.left, ev.clientY-r.top, ev.deltaY<0?1.1:1/1.1);
+},{passive:false});
+gStage.addEventListener('dblclick',ev=>{ ev.preventDefault(); gSetFit(); });
 
 async function gifLoad(file){
   if(!file) return;
   gAnim=null; gBtn.textContent='上传播放'; gBtn.disabled=true;
+  gStage.hidden=true; gStage.classList.remove('on'); gCoordsEl.textContent='—';
   gSetBar(0,'解码中…');
   gInfo.textContent=file.name+' · 解码中';
   try{
     const buf=await file.arrayBuffer();
     const t0=performance.now();
-    const r=await gifDecodeAll(buf,gFit.value);
-    if(!r.frames.length) throw new Error('GIF 里没有可解码的帧');
-    const ms=Math.round(performance.now()-t0);
-    gAnim={all:r.frames, delays:r.delays, frames:[], totalMs:0,
-           delay:gModeDelay(r.delays), uploaded:false, total:r.total, src:r.src};
-    gSlice();                                  /* 按设备上限切出真正要传的帧 */
-    const kb=Math.round(gAnim.frames.length*FRAME_B/1024);
-    gInfo.textContent=gAnim.frames.length+' 帧 · '+(gAnim.totalMs/1000).toFixed(1)+'s · '+kb+' KB · '+
-      (gAnim.frames.length*FRAME_B).toLocaleString()+' B'+(r.src==='内置解码'?'（内置解码）':'')+' · '+ms+' ms';
+    const r=await gifPrepare(buf);
+    ggW=r.w; ggH=r.h;
+    gImg.width=ggW; gImg.height=ggH;
+    gImgCtx.clearRect(0,0,ggW,ggH); gImgCtx.drawImage(gTmp,0,0);
+    gAnim={buf:buf, w:ggW, h:ggH, total:r.total, delay:r.delay, count:0, uploaded:false, ms:0};
+    gAnim.ms=Math.round(performance.now()-t0);
+    gStage.hidden=false; gStage.classList.add('on'); gBox.open=true;
+    gview={zoom:1,tx:0,ty:0};
+    gSetFit();
+    gSlice();
     gBtn.disabled=false;
   }catch(err){
     gInfo.textContent='解码失败';
@@ -2294,17 +2429,17 @@ async function gifLoad(file){
     gSetBar(0);
   }
 }
-/* 按设备上限切帧：GMAX 变了就重切，上传标记一并清掉 */
+/* 按 GMAX 重切帧 */
 function gSlice(){
   if(!gAnim) return;
-  const n=Math.min(GMAX, gAnim.all.length);
-  gAnim.frames=gAnim.all.slice(0,n);
-  gAnim.delays=(gAnim.delays||[]).slice(0,n);
-  gAnim.totalMs=gAnim.delays.reduce((a,b)=>a+b,0);
-  gAnim.uploaded=false; gBtn.textContent='上传播放';
+  const n=Math.min(GMAX, gAnim.total);
+  gAnim.count=n; gAnim.uploaded=false; gBtn.textContent='上传播放';
   const el=document.getElementById('gcapN'); if(el) el.textContent=GMAX;
+  const kb=Math.round(n*FRAME_B/1024);
+  gInfo.textContent=n+' 帧 · '+(n*gAnim.delay/1000).toFixed(1)+'s · '+kb+' KB · '+
+    (n*FRAME_B).toLocaleString()+' B'+(gAnim.ms?(' · '+gAnim.ms+' ms'):'');
   gSetMsg((gAnim.total>n)?('只取前 '+n+' 帧（原 '+gAnim.total+' 帧）')
-                         :('就绪：'+n+' 帧，点“上传播放”'),true);
+                         :('就绪：'+n+' 帧，拖动/缩放后点“上传播放”'),true);
 }
 /* 设备上限：只认 max_frames，兼容旧固件的 max_safe，都没有就兜底 100（300 会把这块板打到重启） */
 function gCapOf(j){
@@ -2337,32 +2472,33 @@ function gFailReason(r){
 async function gifPlay(){
   if(gBusy) return;
   if(!gAnim){ show('先选一个 GIF',false); return; }
-  if(!gAnim.frames.length){ show('这个 GIF 没有可用帧',false); return; }
+  if(!gAnim.count){ show('这个 GIF 没有可用帧',false); return; }
   if(gAnim.uploaded){
     const p=await jpost('/anim/play',{loop:true});
-    if(p.ok){ show('播放中（未重传）'+gAnim.frames.length+' 帧',true); gSetMsg('再次播放：只发了 /anim/play，未重传','ok'); }
+    if(p.ok){ show('播放中（未重传）'+gAnim.count+' 帧',true); gSetMsg('再次播放：只发了 /anim/play，未重传','ok'); }
     else { gAnim.uploaded=false; gBtn.textContent='上传播放'; show('设备上没有帧，请重新上传：'+gFailReason(p),false); gSetMsg('设备侧帧已丢失，需重新上传',false); }
     return;
   }
   gSetBusy(true);
   try{
-    let b=await jpost('/anim/begin',{frames:gAnim.frames.length,delay_ms:gAnim.delay});
+    let n=gAnim.count;
+    let b=await jpost('/anim/begin',{frames:n,delay_ms:gAnim.delay});
     if(!b.ok && b.code===413){
       const j=gBody(b), m=gCapOf(j);
       if(m>0 && m<GMAX){
-        GMAX=Math.min(m,HARD); gSlice();      /* 设备给了更小的上限：按它重切一次再发 */
-        b=await jpost('/anim/begin',{frames:gAnim.frames.length,delay_ms:gAnim.delay});
+        GMAX=Math.min(m,HARD); gSlice(); n=gAnim.count;   /* 设备给了更小的上限：重切再发 */
+        b=await jpost('/anim/begin',{frames:n,delay_ms:gAnim.delay});
       }
     }
     if(!b.ok){ const why=gFailReason(b); show(why,false); gSetMsg('begin 失败：'+why,false); gSetBar(0); return; }
-    const n=gAnim.frames.length;
     gSetBar(0,'0/'+n+' 帧');
-    for(let i=0;i<n;i++){
+    const baked=await gifBake(gAnim.buf,n,computeGifCrop());       /* 所有帧共用同一个 crop */
+    for(let i=0;i<baked.length;i++){
       const ctrl=new AbortController(), to=setTimeout(()=>ctrl.abort(),8000);
       let r;
       try{
         r=await fetch('/anim/frame?i='+i,{method:'POST',
-            headers:{'Content-Type':'application/octet-stream'},body:gAnim.frames[i],signal:ctrl.signal});
+            headers:{'Content-Type':'application/octet-stream'},body:baked[i],signal:ctrl.signal});
       }catch(err){
         clearTimeout(to); gSetBar(0); show('第 '+(i+1)+'/'+n+' 帧超时或断连',false);
         gSetMsg('上传中断：第 '+(i+1)+' 帧，检查 WiFi 后重试',false); return;
@@ -2397,7 +2533,6 @@ async function gifStop(){
   else { show('停止失败：'+gFailReason(r),false); gSetMsg('stop 失败：'+gFailReason(r),false); }
 }
 gFile.onchange=e=>{ const f=e.target.files[0]; gifLoad(f); };
-gFit.onchange=()=>{ if(gAnim && gFile.files[0]) gifLoad(gFile.files[0]); };
 animCap();   /* 页面一加载就问一次设备上限，条目里直接显示真实 N */
 
 </script></body></html>)HTML";
@@ -2789,7 +2924,7 @@ static void pixelFrame(const uint8_t *in, int inW, int inH, const PixelOpts &o, 
  * larger than the page itself: it was 40960 B while the page had grown to 42,210 B, which cut the
  * last ~1.2 KB — the tail of the GIF script — and the browser reported gifPlay as undefined.
  * 48 KB in PSRAM: the internal heap cannot afford another 48 KB. */
-#define RESPBUF_SIZE 49152u
+#define RESPBUF_SIZE 65536u
 static char *respBuf = nullptr;
 
 static bool respAlloc() {
@@ -4037,6 +4172,25 @@ void setup() {
   Serial.printf("[BOOT] idle on screen, brightness=%u; content API ready\n", brightness);
 }
 
+/* ---- link keep-warm ----
+ * The AP drops its ARP entry and the STA slides into a dormant state when nothing is sent for a
+ * while; the first request then pays 2-6 s for it. One useless UDP byte every 20 s costs nothing
+ * and keeps both ends awake.
+ */
+static WiFiUDP keepUdp;
+static uint32_t keepNextMs = 0;
+static void linkKeepAlive() {
+  if (ap_mode || WiFi.status() != WL_CONNECTED) return;
+  if (keepNextMs && (int32_t)(millis() - keepNextMs) < 0) return;
+  keepNextMs = millis() + 20000;
+  IPAddress gw = WiFi.gatewayIP();
+  if (!keepUdp.begin(0)) return;                  /* ephemeral local port */
+  keepUdp.beginPacket(gw, 9);
+  keepUdp.write((uint8_t)0);
+  keepUdp.endPacket();
+  keepUdp.stop();
+}
+
 void loop() {
   const uint32_t tLoop = micros();
   /* a boost window ends on its own; the cap and the brightness come back down with it */
@@ -4064,6 +4218,7 @@ void loop() {
 
   pollParkedHttp();
   pollParkedTls();
+  linkKeepAlive();
   httpPoll();
   httpsPoll();
   tickModes();

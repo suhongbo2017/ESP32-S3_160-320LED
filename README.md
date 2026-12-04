@@ -237,7 +237,7 @@ JS 用 `fetch` 打 `/text`、`/clear`、`/bright`。校验：HTML 标签闭合�
 | 路由 | 视图 | 内容 |
 |------|------|------|
 | `GET /` 或 `GET /text.html` | 文字 | 通知（队列 8）、滚动字幕、静态多行文本、idle 画面、亮度 |
-| `GET /image.html` | 图片 | 选图 → **固定 2:1 视窗里拖动/捏合图片** → 128×64 实时预览 → 发送 |
+| `GET /image.html` | 图片 + 动图 | 图片：选图 → **固定 2:1 视窗里拖动/捏合图片** → 128×64 实时预览 → 发送；动图：选 GIF → **同款 2:1 视窗 `#gstage` 定构图** → 上传全部帧播放（见下节） |
 | `GET /music.html` | — | **已移除**：302 → `/`（2026-11-30，音乐律动功能取消，只有文字与图片两页） |
 
 图片页交互（手机相册"设头像"式，**不再拖框**）：
@@ -271,6 +271,20 @@ JS 用 `fetch` 打 `/text`、`/clear`、`/bright`。校验：HTML 标签闭合�
 - 发送只发选框区域，输出仍是 128×64 RGB565 16384 B：处理选 `1:1 原样` → `/image`，选风格 → `/pixel?size=128x64&style=…`；
 - 选框内全黑（解码失败）时拒绝发送并提示。
 页面大小：每个路由约 **15.8 KB**（单文档 + 视图注入），内联 JS `node --check` 通过。
+
+## 动图（GIF）网页：`#gstage` 定构图
+
+动图区块在 `/image.html` 里，与图片页共用同一套交互语义：
+
+- 选 GIF 后出现 **`#gstage`**（与 `#stage` 同一段 CSS：`min(100%,60vh)`、`aspect-ratio:2/1`、`max-height:none`、inset 边框、`overflow:hidden`、`touch-action:none`），画首帧，拖动/捏合/滚轮/双击复位，按钮 `适应 (cover)` / `原图 1:1` / `重置` + 100–300% 滑条；
+- **`computeGifCrop()` 是唯一把 GIF 视窗反推成源图坐标的函数**（偶数宽、`h=w/2`，与 `computeCrop()` 同构），上传时**所有帧共用这一个矩形**，否则逐帧边界不同会抖；
+- 解码与内存：只解前 `min(总帧数, 设备上限)` 帧（上限由 `/anim/status` 的 `max_frames` 决定，当前 100），320 帧 GIF 在 100 上限下只解 100 帧，省约 3.3 MB 与一半以上解码时间；
+- 上传路径不变：`POST /anim/begin` → 逐帧 `POST /anim/frame` → `POST /anim/play`；`GET /anim/status` 回 `frames/cur/playing/fps_max/max_frames`；
+- 构图一致性验收方法（可复现）：用四象限图案的 GIF，裁纯色区上传后 `GET /frame`（128×64 RGB565）应单色；裁跨象限区域后设备四角颜色应与裁剪边界一一对应。
+
+页面体积与缓冲：`GET /image.html` 现在是 **48,549 B**，固件 `RESPBUF_SIZE = 65536`（PSRAM 优先）。**改页面后必须核对**：`curl -s -o NUL -w "%{size_download}" http://192.168.99.38/image.html` 的长度与源码去 CR 后一致，且 `curl -s .../image.html | tail -c 20` 是 `</script></body></html>`——超缓冲会静默截断，页面看着能开但 JS 是半截。
+
+空闲唤醒：STA 一律 `esp_wifi_set_ps(WIFI_PS_NONE)`，并在 `ARDUINO_EVENT_WIFI_STA_CONNECTED` / `STA_GOT_IP` 回调里**重设一次**（重连/漫游会把驱动省电改回 DTIM）；另有 20 s 一次的 UDP 保温包刷新 ARP。实测空闲 60 s 后首个 `GET /status`：**31–64 ms**（修复前 1.9 s 不 ping、2–6 s 长空闲）；`/status` 的 `sleep` 应为 0。
 
 ## POST /pixel（方案 B：设备只做像素化）
 
