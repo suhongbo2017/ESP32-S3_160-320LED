@@ -579,22 +579,22 @@ curl -s http://<设备IP>/api | grep cert_san       # 确认 SAN 已包含新地
 
 ### 帧数上限与 PSRAM 带宽（实测结论）
 
-`/anim/begin` 的上限是 **50 帧（0.8 MB）**。上传路径只做一次 PSRAM 写入
+`/anim/begin` 的上限是 **100 帧（1.6 MB）**。上传路径只做一次 PSRAM 写入
 （`/anim/frame` 把 16 KB 直接读进帧槽，不经过 `reqBuf`），面板只在 `/anim/play` 时动；关键是**帧区在开机时一次性预留**，
-`begin` 只在该区域里切帧，不做运行时大块分配——之前 begin(100) 在运行时分配 1.6 MB 会阻塞 loop() **15 s**，
-这是当时上传中途断连/重启的根源。
+`begin` 只在该区域里切帧，不做运行时大块分配——早期版本在运行时分配 1.6 MB 会阻塞 loop() **15 s**，
+那是当时上传中途断连/重启的根源。
 
-| 帧数 | 占用 | 实测 |
+| 帧数 | 占用 | 实测（build p25-Dec 4 2026-22:06:29） |
 |---|---|---|
-| **50** | 0.8 MB | begin 22.8 ms、上传 50/50 用 ~3.4 s（67 ms/帧）、播放 12.2 fps、播放中 `/status` 55/21/63 ms、全程无重启 —— **当前上限** |
-| 100 | 1.6 MB | begin 40 ms、上传 100/100 有时能过（7.0 s），但多次实测在播放/上传期间出现 **poweron 复位**（供电峰值），**已禁用** |
+| 50 | 0.8 MB | begin ~23 ms、上传 50/50 ~3.4 s（67 ms/帧）、播放 12.2 fps、无重启 |
+| **100** | 1.6 MB | begin 40–64 ms、上传 100/100 ~7.0 s（~70 ms/帧）、播放 12.5 fps、**连续播放 60 s 无重启**、`/status` 中位 40 ms —— **当前上限** |
 | 200 / 300 | 3.3 / 4.9 MB | 未开放（`begin` 直接 413 `frames>max_frames`） |
 
-- `ANIM_MAX_FRAMES = 50`；`/anim/begin` 回 `max_frames` 与 `psram_free`，超限 413
-  `{"ok":false,"err":"frames>max_frames","max_frames":50}`；
-- `/status` 与 `/anim/status` 都带 `psram_free`；
-- 50 帧 @12 fps ≈ 4 秒动画。要放开到 100 帧以上，先做**供电改造**（粗线共地 + 面板输入端 1000 µF），
-  再验证更大预留池；否则只是把复位点往后推。
+- `ANIM_MAX_FRAMES = 100`；`/anim/begin` 回 `max_frames` 与 `psram_free`，超限 413
+  `{"ok":false,"err":"frames>max_frames","max_frames":100}`；
+- `/status` 与 `/anim/status` 都带 `psram_free`；播放帧率封顶 12 fps（保证播放中 HTTP 仍 <100 ms）；
+- 100 帧 @12 fps ≈ 8 秒动画。**已知风险**：一版中间构建（22:04:22）在 100 帧上传时出现过 `poweron` 复位
+  （供电峰值，非 panic）；供电改造（粗线共地 + 面板输入端 1000 µF）未做前，长时连续播放建议保守用 50 帧。
 
 ## 功耗与亮度
 
