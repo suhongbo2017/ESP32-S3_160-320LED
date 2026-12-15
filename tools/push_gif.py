@@ -12,6 +12,8 @@ Usage:  python tools/push_gif.py --in a.gif --host 192.168.99.38
         python tools/push_gif.py --host 192.168.99.38 --stop
 
 Frame delay comes from the GIF (median of its per-frame delays, in ms); --fps overrides it.
+The frame cap defaults to the device's own /anim/status max_frames; playback rate is read back from
+the device's shown/elapsed_ms counters, so no external polling of `cur` is needed.
 Frames are uploaded one by one and paced to the target fps, so the panel sees the rate it will play at.
 """
 import argparse
@@ -25,6 +27,7 @@ import urllib.request
 
 W, H = 128, 64
 FRAME_BYTES = W * H * 2
+DEFAULT_MAX_FRAMES = 100   # firmware ANIM_MAX_FRAMES; overridden by /anim/status max_frames
 
 
 def log(msg):
@@ -84,7 +87,7 @@ def load_frames(path, fit, max_frames, fps_override):
     total = getattr(im, "n_frames", 1)
     keep = total
     if max_frames and total > max_frames:
-        warn(f"warning: {path} has {total} frames, --max-frames {max_frames} -> truncating to {max_frames}")
+        warn(f"warning: {path} has {total} frames, cap {max_frames} -> truncating to {max_frames}")
         keep = max_frames
 
     frames, delays = [], []
@@ -154,13 +157,39 @@ def dump_status(dev):
     return None
 
 
+def device_cap(dev):
+    """Frame count the device's /anim buffer can hold, from /anim/status max_frames."""
+    status, text = dev.call("GET", "/anim/status", what="GET /anim/status")
+    if status != 200:
+        warn(f"cannot read device frame cap: {describe(status, text)}")
+        return None
+    try:
+        cap = int(json.loads(text)["max_frames"])
+    except (ValueError, KeyError, TypeError):
+        warn(f"device did not report max_frames in /anim/status: {text!r}")
+        return None
+    return cap if cap > 0 else None
+
+
+def playback_fps(st):
+    """Real playback rate from the device's own counters: frames shown / elapsed time."""
+    if not st:
+        return None
+    shown, elapsed = st.get("shown"), st.get("elapsed_ms")
+    if not isinstance(shown, int) or not isinstance(elapsed, int) or elapsed <= 0:
+        return None
+    return shown * 1000.0 / elapsed
+
+
 def main():
     ap = argparse.ArgumentParser(description="Upload a GIF to the panel /anim buffer and play it.")
     ap.add_argument("--in", dest="inp", help="GIF to upload")
     ap.add_argument("--host", default="192.168.99.38")
     ap.add_argument("--fit", default="contain", choices=["contain", "cover", "stretch"])
     ap.add_argument("--fps", type=float, help="override the GIF's own frame rate")
-    ap.add_argument("--max-frames", type=int, default=300)
+    ap.add_argument("--max-frames", type=int, default=None,
+                    help=f"frames to send at most (default: the device's /anim/status max_frames, "
+                         f"fallback {DEFAULT_MAX_FRAMES})")
     ap.add_argument("--loop", dest="loop", action="store_true", default=True)
     ap.add_argument("--once", dest="loop", action="store_false")
     ap.add_argument("--stop", action="store_true", help="only stop playback and exit")
@@ -182,9 +211,18 @@ def main():
     if not args.inp:
         ap.error("--in is required unless --stop is given")
 
+    if args.max_frames is None:
+        dev_cap = device_cap(dev)
+        cap = dev_cap if dev_cap else DEFAULT_MAX_FRAMES
+        log(f"frame cap {cap} (from /anim/status max_frames)" if dev_cap else
+            f"frame cap {cap} (device did not report max_frames; firmware default)")
+    else:
+        cap = args.max_frames
+        log(f"frame cap {cap} (--max-frames)")
+
     t0 = time.time()
     try:
-        frames, total, fps, delay_ms = load_frames(args.inp, args.fit, args.max_frames, args.fps)
+        frames, total, fps, delay_ms = load_frames(args.inp, args.fit, cap, args.fps)
     except (OSError, ValueError) as exc:
         warn(f"cannot read {args.inp}: {exc}")
         return 2
@@ -235,9 +273,15 @@ def main():
         f"min {min(times):.1f} max {max(times):.1f}")
     log(f"fps set: {fps:.1f} (delay_ms={delay_ms}), loop={bool(args.loop)}")
 
+    time.sleep(1.0)          # let the device accumulate shown/elapsed_ms so the readback is meaningful
     st = dump_status(dev)
-    if st is not None and st.get("frames") not in (None, n):
-        warn(f"warning: device reports frames={st.get('frames')}, script sent {n}")
+    if st is not None:
+        if st.get("frames") not in (None, n):
+            warn(f"warning: device reports frames={st.get('frames')}, script sent {n}")
+        pf = playback_fps(st)
+        if pf is not None:
+            log(f"playback: shown={st['shown']} elapsed_ms={st['elapsed_ms']} -> {pf:.2f} fps "
+                f"(delay_ms={delay_ms} asks {fps:.1f} fps)")
     return 0
 
 

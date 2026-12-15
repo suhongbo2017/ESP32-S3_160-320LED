@@ -400,7 +400,8 @@ curl http://192.168.99.38/status
 命令行封装（stdlib，默认 1 次/秒、重试 3 次后停止）：
 `tools/push_notify.py --text … --colour … --hold-ms …`、`tools/push_marquee.py --text … --speed-px … [--no-loop|--stop]`、
 `tools/push_text.py --text …`、`tools/push_image.py --pattern gradient`、
-`tools/push_gif.py --in a.gif [--fit contain|cover|stretch] [--fps 16] [--max-frames 300] [--once]`（动图：`/anim/begin` → 逐帧 → `/anim/play`，`--stop` 只停播放）。
+`tools/push_gif.py --in a.gif [--fit contain|cover|stretch] [--fps 16] [--max-frames N] [--once]`（动图：`/anim/begin` → 逐帧 → `/anim/play`，`--stop` 只停播放；
+`--max-frames` 默认取 `/anim/status` 的 `max_frames`，结束时按 `shown`/`elapsed_ms` 打印实测播放 fps）。
 
 常见错误：缺 `text` → `400 missing "text"`；body > 18 KB → `413 payload too large`；未知路径 → `404 not found`。
 通知/滚动/idle 改的是"内容层"，显示参数（10 MHz / phase1 / depth8 / latch8 / 双缓冲）与引脚不受影响。
