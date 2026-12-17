@@ -417,6 +417,7 @@ curl http://192.168.99.38/status
 | `POST /notify` | `{"text":"…","color":"#RRGGBB","align":"left|center","hold_ms":3000,"bg":"#000000"}` | `{"queued":true,"len":N,"dropped":M}` |
 | `POST /marquee` | `{"text":"…","color":"#RRGGBB","speed_ms":80,"loop":true}`（`speed_px` 1–8 仍兼容） | `{"marquee":true,"speed_ms":N,"speed_px":P,"loop":true|false}` |
 | `POST /stop` | 无 body | `{"ok":true,"mode":"idle"}` |
+| `POST /reboot` | 无 body | `{"ok":true,"reboot_in_ms":800}`（800 ms 后重启） |
 | `POST /idle` | **deprecated**：待机改为滚动本机 IP，`text` 被忽略（保留路由以免旧脚本报错） | `{"ok":true,"deprecated":true}` |
 
 行为与边界：
@@ -663,6 +664,13 @@ curl -s http://192.168.99.38/update/info
 curl -X POST --data-binary @.pio/build/esp32-s3-devkitc-1/firmware.bin \
      -H 'Content-Type: application/octet-stream' http://192.168.99.38/update/upload
 ```
+
+## 重启（POST /reboot + 顶部全局条「重启」按钮）
+
+- 固件：`POST /reboot`（无 body）→ 立刻回 `{"ok":true,"reboot_in_ms":800}`，把 `rebootAt = millis() + 800` 交给 loop 里现成的定时重启（与 `/netip` 同一套，`loop()` 到点 `esp_restart()`）；重复调用幂等（重新排期 800 ms）。不写 NVS、不动其它状态。
+- 重启后：回到待机滚本机 IP；NVS/WiFi/静态 IP/亮度配置保留；RAM 里的帧池（`/anim`）、通知队列、状态机、`blankHold` 全部清空，页面需要重新上传图片/动图。
+- 网页：顶部固定全局条 `#gbar`（亮度/提升/黑屏/停止/重启 同排）加「重启」按钮 `#breboot`；点击先 `confirm('确认重启设备？')`，取消什么都不做；确认后 `POST /reboot`，状态区显示「设备重启中…」，每 2 s 轮询 `/api`，等 uptime 变小或期间断连后重新出现即提示「已重启（build）」（同时刷新 `powerTick` 状态行），期间按钮禁用防重复；失败显示 HTTP 错误原文；90 次轮询（~3 分钟）仍未恢复则提示超时并恢复按钮。
+- `/api` 的 `routes` 列表已加入 `/reboot`。
 
 ## 功耗与亮度
 

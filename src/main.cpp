@@ -1653,6 +1653,7 @@ button:disabled{opacity:.45}
   <button class="gray" id="bboost" onclick="boost()">提升</button>
   <button class="gray" onclick="clearScreen()">黑屏</button>
   <button class="gray" onclick="stopAll()">停止</button>
+  <button class="gray" id="breboot" onclick="rebootDev()">重启</button>
  </div>
  <div class="r"><span class="small" id="gstat">—</span><span class="small" id="eff">≈-- A</span></div>
 </div>
@@ -1928,13 +1929,14 @@ async function setBright(v){
   else show('亮度失败 HTTP '+r.code,false);
 }
 /* cap / boost / estimated current, refreshed from /status */
-let capNow=128, boostLeft=0, boostTimer=null;
+let capNow=128, boostLeft=0, boostTimer=null, lastUptime=0, rebootTimer=null;
 function ampText(mA){ return '预计 ≈'+(mA/1000).toFixed(1)+' A'; }
 async function powerTick(){
   const r=await call('/status');
   if(!r.ok) return;
   try{
     const j=JSON.parse(r.text);
+    if(j.uptime_ms!==undefined) lastUptime=j.uptime_ms;
     capNow=j.cap; boostLeft=j.boost_left_s||0;
     const br=document.getElementById('br');
     br.max=capNow;
@@ -1963,6 +1965,33 @@ async function boost(){
     boostTimer=setInterval(powerTick,1000);
     powerTick();
   } else show('提升失败 HTTP '+r.code+' '+r.text,false);
+}
+async function rebootDev(){
+  if(!confirm('确认重启设备？')) return;
+  const btn=document.getElementById('breboot');
+  if(btn.disabled) return;
+  btn.disabled=true;
+  const r=await call('/reboot',{method:'POST'});
+  if(!r.ok){ btn.disabled=false; show('重启失败 HTTP '+r.code+' '+r.text.replace(/\n/g,''),false); return; }
+  show('设备重启中…',true);
+  const gs=document.getElementById('gstat'); if(gs) gs.textContent='设备重启中…';
+  const up0=lastUptime;
+  let seenDown=false, ticks=0;
+  if(rebootTimer){ clearInterval(rebootTimer); rebootTimer=null; }
+  rebootTimer=setInterval(async()=>{
+    ticks++;
+    const a=await call('/api');
+    if(!a.ok){ seenDown=true; if(ticks>90){ clearInterval(rebootTimer); rebootTimer=null; btn.disabled=false; show('设备重启超时未恢复，请手动检查',false); } return; }
+    let j={}; try{ j=JSON.parse(a.text); }catch(_){}
+    const restarted = seenDown || (up0>0 && j.uptime_ms!==undefined && j.uptime_ms<up0);
+    if(restarted && j.build){
+      clearInterval(rebootTimer); rebootTimer=null; btn.disabled=false;
+      show('已重启（'+j.build+'）',true);
+      powerTick();
+      return;
+    }
+    if(ticks>90){ clearInterval(rebootTimer); rebootTimer=null; btn.disabled=false; show('设备重启超时未恢复，请手动检查',false); }
+  },2000);
 }
 setInterval(powerTick,3000);
 powerTick();
@@ -3544,7 +3573,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
              "\"reset_reason\":\"%s\","
              "\"has_stage\":%s,\"has_box\":%s,\"routes\":[\"/status\",\"/text\",\"/notify\","
              "\"/marquee\",\"/stop\",\"/idle\",\"/clear\",\"/bright\",\"/boost\",\"/image\","
-             "\"/pixel\",\"/netip\",\"/frame\",\"/api\",\"/pageinfo\"],\"uptime_ms\":%u}\n",
+             "\"/pixel\",\"/netip\",\"/frame\",\"/api\",\"/pageinfo\",\"/reboot\"],\"uptime_ms\":%u}\n",
              PAGE_BUILD, WiFi.macAddress().c_str(), tlsReady ? "true" : "false", CERT_SAN,
              (unsigned)tlsLastMs, (unsigned)tlsHandshakes, (unsigned)tlsFailures,
              mdns_ok ? "p25.local" : "", ip_static ? "static" : "dhcp", resetReasonName(),
@@ -3629,6 +3658,13 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
         }
       }
     }
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/reboot")) {
+    /* Same timer /netip uses: the reply goes out first, esp_restart() runs 800 ms later.
+     * Re-arming an already scheduled reboot is fine (idempotent, just pushes it 800 ms out). */
+    const bool wasArmed = rebootAt != 0;
+    rebootAt = millis() + 800;
+    Serial.printf("[SYS] reboot scheduled (+800 ms, %s)\n", wasArmed ? "re-armed" : "armed");
+    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"reboot_in_ms\":800}\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/clear")) {
     demo_on = false;
     animStopNow();                       /* otherwise the player repaints 80 ms later */
@@ -4652,7 +4688,7 @@ void loop() {
 
   /* Deferred reboot for /netip: the HTTP response must be out of the socket first. */
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {
-    Serial.println("[NET] rebooting now");
+    Serial.println("[SYS] rebooting now");
     delay(50);
     ESP.restart();
   }
