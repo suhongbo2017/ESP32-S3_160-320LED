@@ -177,6 +177,7 @@ static uint16_t *shadow565 = nullptr;
 /* Set by /clear: the idle redraw would otherwise paint the idle text right back over the black.
  * Cleared by any real content request (/text, /image, /pixel, /anim/play, /notify, /idle). */
 static bool blankHold = false;
+static bool idleScroll = false;          /* true only while the idle screen owns the panel */
 
 static void shadowInit() {
   if (!shadow565) shadow565 = (uint16_t *)heap_caps_malloc(128 * 64 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1002,6 +1003,7 @@ static void buildTextResponse(const char *body, char *resp, size_t respLen, int 
 static bool applyImage(const uint8_t *p, size_t len) {
   if (!dma_display) return false;
   blankHold = false;
+  idleScroll = false;
   const int W = dma_display->width(), H = dma_display->height();
   if (len != (size_t)W * H * 2) return false;
   demo_on = false;
@@ -1246,8 +1248,30 @@ static void wifiStart() {
  * notification is on screen or the marquee scrolls.
  */
 
-static String idleText = "P2.5 ready";
+static String idleText = "P2.5 ready";   /* deprecated: /idle ignores text; kept only for old references */
+static String idleLine;                  /* what the idle screen shows: "IP 192.168.99.38" (or AP / no-net) */
 static uint16_t idleColour = 0xFFFF;
+static int32_t idleX = 0;                /* horizontal scroll offset (px) */
+static uint32_t idleTotal = 0;           /* measured width of idleLine */
+static uint16_t idleSpeedMs = 40;        /* ms per pixel, same default gear as the marquee */
+static uint32_t idleNextMs = 0;
+static uint32_t idleFrames = 0;
+
+/* The idle title is the board's own address, read live so a DHCP renewal or AP fallback shows up. */
+static String idleIpLine() {
+  if (ap_mode) return String("IP ") + WiFi.softAPIP().toString();
+  if (WiFi.status() == WL_CONNECTED) return String("IP ") + WiFi.localIP().toString();
+  return String("IP --");
+}
+
+static void idleRefresh(bool force) {
+  const String now = idleIpLine();
+  if (force || now != idleLine) {
+    idleLine = now;
+    idleTotal = (uint32_t)measureText(idleLine.c_str());
+    idleX = 0;
+  }
+}
 
 struct Note { String text; uint16_t colour, bg; uint8_t align; uint8_t size; uint32_t holdMs; };
 static const uint8_t NOTE_CAP = 8;
@@ -1362,29 +1386,40 @@ static void drawWrappedBlock(const char *text, uint16_t colour, uint8_t align, u
   frameEnd();
 }
 
-static void drawIdle() {
-  mode = M_IDLE;
-  if (blankHold) return;          /* /clear asked for a black screen: keep it black */
-  current = nullptr;
+/* One frame of the idle scroll: the local IP enters from the right and moves left, looping.
+ * Only the 16 px text band is cleared instead of the whole 128x64 panel. */
+static void drawIdleFrame(bool fullClear = false) {
   if (!dma_display) return;
   const int W = dma_display->width(), H = dma_display->height();
-  frameBegin();
-  frameSig = fnv1a(2166136261u, idleText.c_str(), idleText.length());
+  const int y = (H - 16) / 2;
+  frameBegin(idleLine.c_str(), idleLine.length());
   frameSig = fnv1a(frameSig, &idleColour, sizeof idleColour);
-  dma_display->fillScreen(dma_display->color565(0, 0, 0));
-  if (idleText.length()) {
-    const char *t = idleText.c_str();
-    const int w = measureText(t);
-    drawTextLine(t, (W - w) / 2, (H - 16) / 2, idleColour, W);
-  }
+  if (fullClear) dma_display->fillScreen(dma_display->color565(0, 0, 0));   /* clear leftovers of the last screen */
+  else dma_display->fillRect(0, y, W, 16, dma_display->color565(0, 0, 0));
+  if (idleLine.length()) drawTextLine(idleLine.c_str(), W - (int)idleX, y, idleColour, W);
   flushFrame();
   frameEnd();                              /* count what was drawn: keeps frame_mean/eff/est live */
-  Serial.printf("[IDLE] shown (%u bytes)\n", (unsigned)idleText.length());
+  if (++idleFrames % 25 == 0)
+    Serial.printf("[IDLE] x=%d total=%u text=%s\n", (int)idleX, (unsigned)idleTotal, idleLine.c_str());
+}
+
+static void drawIdle() {
+  mode = M_IDLE;
+  current = nullptr;
+  idleScroll = !blankHold;
+  if (blankHold) return;          /* /clear asked for a black screen: keep it black */
+  if (!dma_display) return;
+  idleRefresh(true);
+  idleX = 0;
+  idleNextMs = millis();
+  idleFrames = 0;
+  drawIdleFrame(true);
 }
 
 static void startNextNote() {
   if (qLen == 0) { drawIdle(); return; }
   current = &queue[qHead];
+  idleScroll = false;
   mode = M_NOTIFY;
   glyphScale = current->size < 1 ? 1 : (current->size > 3 ? 3 : current->size);
   drawWrappedBlock(current->text.c_str(), current->colour, current->align, current->bg);
@@ -1442,6 +1477,7 @@ static void startMarquee(const String &text, uint16_t colour, uint16_t speedMs, 
   marqNextMs = millis();
   marqTotal = measureText(marqText.c_str());
   marqFrames = 0;
+  idleScroll = false;
   mode = M_MARQUEE;
   drawMarquee();
   Serial.printf("[MARQ] start %u bytes step=%ums/px total=%d loop=%d\n", (unsigned)text.length(),
@@ -1449,7 +1485,25 @@ static void startMarquee(const String &text, uint16_t colour, uint16_t speedMs, 
 }
 
 static void tickModes() {
-  if (mode == M_NOTIFY) {
+  if (mode == M_IDLE) {
+    if (!idleScroll || blankHold || !dma_display) return;
+    const uint32_t now = millis();
+    if ((int32_t)(now - idleNextMs) < 0) return;
+    const String cur = idleIpLine();
+    if (cur != idleLine) {                 /* address changed: restart the scroll with the new text */
+      idleRefresh(true);
+      idleNextMs = now;
+      drawIdleFrame();
+      return;
+    }
+    uint16_t steps = 1 + (uint16_t)((now - idleNextMs) / idleSpeedMs);
+    if (steps > 8) steps = 8;
+    idleX += steps;
+    idleNextMs += (uint32_t)steps * idleSpeedMs;
+    if ((int32_t)(now - idleNextMs) > 200) idleNextMs = now + idleSpeedMs;
+    if (idleX > (int32_t)idleTotal + dma_display->width()) idleX = 0;   /* loop seamlessly */
+    drawIdleFrame();
+  } else if (mode == M_NOTIFY) {
     if ((int32_t)(millis() - noteDueMs) >= 0) {
       qHead = (uint8_t)((qHead + 1) % NOTE_CAP);
       if (qLen) qLen--;
@@ -1508,7 +1562,7 @@ static void jsonStatus(char *out, size_t outLen) {
            "\"boost_left_s\":%u,\"est_mA\":%u,\"i_full_mA\":%u,"
            "\"marq_x\":%d,\"marq_speed_ms\":%u,\"marq_total\":%d,"
            "\"frame_hash\":\"0x%08X\",\"psram_free\":%u,\"sleep\":%d,"
-           "\"anim\":%s,\"blank\":%s,\"build\":\"%s\"}",
+           "\"anim\":%s,\"blank\":%s,\"idle\":\"%s\",\"build\":\"%s\"}",
            net, ip.c_str(), ip_static ? "static" : "dhcp",
            sta_ssid.length() ? sta_ssid.c_str() : "",
            (ap_mode || WiFi.status() != WL_CONNECTED) ? 0 : WiFi.RSSI(),
@@ -1523,7 +1577,8 @@ static void jsonStatus(char *out, size_t outLen) {
                                         ? (boostUntil - millis() + 999) / 1000 : 0) : 0),
            (unsigned)estmA, (unsigned)iFullmA, (int)marqX, (unsigned)marqSpeedMs, (int)marqTotal,
            (unsigned)frameHash, (unsigned)ESP.getFreePsram(), (int)WiFi.getSleep(),
-           animPlaying ? "true" : "false", blankHold ? "true" : "false", PAGE_BUILD);
+           animPlaying ? "true" : "false", blankHold ? "true" : "false",
+           idleIpLine().c_str(), PAGE_BUILD);
 }
 
 /* ------------------------- minimal HTTP server + page ------------------------- */
@@ -3389,6 +3444,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     current = nullptr;
     clearAll();
     blankHold = true;                    /* keep idle from redrawing over the black */
+    idleScroll = false;
     mode = M_IDLE;
     snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"mode\":\"off\",\"anim\":false}\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/netip")) {
@@ -3547,13 +3603,10 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     drawIdle();
     snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"mode\":\"idle\",\"anim\":false}\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/idle")) {
-    char text[256], colStr[16];
+    /* deprecated: the idle screen shows the board's own IP now; "text" is ignored on purpose. */
     blankHold = false;
-    if (jsonField((const char *)reqBuf, "text", text, sizeof(text))) idleText = String(text);
-    if (jsonField((const char *)reqBuf, "color", colStr, sizeof(colStr)))
-      idleColour = parseColourStr(colStr, idleColour);
     if (mode == M_IDLE) drawIdle();
-    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"idle_len\":%u}\n", (unsigned)idleText.length());
+    snprintf(respBuf, RESPBUF_SIZE, "{\"ok\":true,\"deprecated\":true}\n");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/pixel")) {
     char style[16] = "photo", buff[16];
     qGetStr(query, "style", style, sizeof(style));
@@ -3611,6 +3664,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/text")) {
     blankHold = false;
+    idleScroll = false;
     buildTextResponse((const char *)reqBuf, respBuf, RESPBUF_SIZE, code);
   } else if (!strcmp(method, "POST") && !strcmp(path, "/anim/begin")) {
     char numStr[16];
@@ -3695,6 +3749,7 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
       animPlayStartMs = millis();
       animElapsedMs = 0;
       animPlaying = true;
+      idleScroll = false;
       mode = M_ANIM;
       Serial.printf("[ANIM] play loop=%d frames=%u delay=%u\n", (int)animLoop,
                     (unsigned)animFrames, (unsigned)animDelayMs);

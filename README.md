@@ -373,10 +373,10 @@ curl -X POST -H "Content-Type: application/json" \
 curl -X POST http://192.168.99.38/stop
 # -> {"ok":true,"mode":"idle"}
 
-# 4 idle 画面（空 text = 纯黑）
+# 4 /idle 已 deprecated：待机画面固定为本机 IP 横向滚动，text 被忽略
 curl -X POST -H "Content-Type: application/json" \
-  --data '{"text":"P2.5 ready","color":"#ffffff"}' http://192.168.99.38/idle
-# -> {"ok":true,"idle_len":10}
+  --data '{"text":"anything"}' http://192.168.99.38/idle
+# -> {"ok":true,"deprecated":true}
 
 # 5 静态/多行文本（可选 scroll、line、max_lines）
 curl -X POST -H "Content-Type: application/json" \
@@ -415,7 +415,7 @@ curl http://192.168.99.38/status
 | `POST /notify` | `{"text":"…","color":"#RRGGBB","align":"left|center","hold_ms":3000,"bg":"#000000"}` | `{"queued":true,"len":N,"dropped":M}` |
 | `POST /marquee` | `{"text":"…","color":"#RRGGBB","speed_ms":80,"loop":true}`（`speed_px` 1–8 仍兼容） | `{"marquee":true,"speed_ms":N,"speed_px":P,"loop":true|false}` |
 | `POST /stop` | 无 body | `{"ok":true,"mode":"idle"}` |
-| `POST /idle` | `{"text":"","color":"#RRGGBB"}`（空 text = 纯黑） | `{"ok":true,"idle_len":N}` |
+| `POST /idle` | **deprecated**：待机改为滚动本机 IP，`text` 被忽略（保留路由以免旧脚本报错） | `{"ok":true,"deprecated":true}` |
 
 行为与边界：
 
@@ -428,7 +428,12 @@ curl http://192.168.99.38/status
   英文/数字用与汉字相同的裁剪路径（内置 5×8 字模，不再走 Adafruit `write()` 的自动换行）。**`speed_ms` = 每像素毫秒数（20–300，默认 40）**，按时间表推进（每 `speed_ms` 走 1 px）；
   `speed_px` 1–8 是旧单位，映射为 `400/p` ms/px：1→300、2→200、3→133、4→100、5→80、6→67、7→57、8→50，
   响应里回显实际生效的 `speed_ms` 与来源 `speed_px`（用 speed_ms 时为 0）。`loop:false` 播完回 idle；`/stop` 立即回 idle 并清空队列。
-- idle 默认黑底 + 小字 `P2.5 ready`（开机即 idle）。
+- **待机（M_IDLE）现在是本机 IP 横向滚动**：文本 `IP <本机地址>`（STA 用 `WiFi.localIP()`，AP 兜底用 `WiFi.softAPIP()` → `IP 192.168.4.1`，都没有则 `IP --`），
+  黑底 + `idleColour`（默认白），16 px 字高、`idleSpeedMs = 40 ms/px`（与滚动字幕默认档相同），从右向左滚动并连续循环；
+  每次进入待机 / IP 变化时重新取文本并从头滚。`/status` 增加 `idle` 字段给出当前待机字符串（如 `IP 192.168.99.38`）。
+  IP 滚动只在空闲时占用面板：通知 / 图片 / 动图 / pixel / 静态文本 / 字幕出现时让位（`idleScroll=false`），结束后回待机继续滚；
+  `/clear` 的 `blankHold` 仍是最高优先级（黑屏时不滚，直到有内容请求清除它）。
+  `idleText` 不再显示，`/idle` 路由保留但忽略 `text`，返回 `{"ok":true,"deprecated":true}`。
 - 换行规则（通知与多行文本共用）：每行不超过面板宽度；**ASCII 单词不拆开**；**CJK 标点不落行首**；不拆 UTF-8 序列；超出面板高度的行直接裁剪（不报错）。
   未做的避头尾细则：不做数字/单位/引号配对等更细规则，也不做行末标点挤压。
 - 错误统一 400 + 原因（如 `missing "text"`）；body 上限仍是 18 KB。
