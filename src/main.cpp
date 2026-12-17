@@ -1587,165 +1587,186 @@ static void jsonStatus(char *out, size_t outLen) {
 
 static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="zh"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>P2.5 128x64</title><style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;padding:69px 6px 6px;background:#111;color:#eee;
- font-size:13px;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden}
-#gbar{position:fixed;top:0;left:0;right:0;z-index:60;padding:3px 6px;box-sizing:border-box;
- background:#0d0d0d;border-bottom:1px solid #2a2a2a;display:flex;flex-direction:column;gap:2px}
-#gbar .r{display:flex;align-items:center;gap:6px;min-width:0}
-#gbar input[type=range]{flex:1 1 auto;min-width:90px}
-#gbar button{flex:0 0 auto;min-width:44px;height:32px;min-height:32px;padding:0 6px;font-size:14px}
-#gstat{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ad;font-size:11px}
-header{flex:0 0 auto;position:sticky;top:0;z-index:10;background:#111;border-bottom:1px solid #222}
-main{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:6px 2px 2px}
-footer{flex:0 0 auto;font-size:11px;color:#777;padding-top:2px}
-h1{font-size:14px;margin:0;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
-#pb{display:inline-block;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
-.row1{display:flex;align-items:center;gap:8px}
-nav{display:flex;gap:4px;flex:1}
-nav a{flex:1;display:flex;align-items:center;justify-content:center;min-height:34px;padding:4px;border-radius:6px;background:#222;color:#bbb;text-decoration:none;font-size:14px}
-nav a.on{background:#2d7ef7;color:#fff}
+<title>P2.5 128x64</title><style>*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(120% 60% at 50% 0%,#12343c 0%,#0b1a20 45%,#081217 100%);color:#e6f2f3;font:13px/1.35 system-ui,-apple-system,"Microsoft YaHei",sans-serif;-webkit-text-size-adjust:100%}
+#app{max-width:540px;margin:0 auto;padding:10px 12px 14px}
+.top{display:flex;align-items:center;gap:8px;font-size:12px;color:#8fb3b8;flex-wrap:wrap}
+.top .on{color:#5eead4}
+#gstat{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip{margin-left:auto;background:#12333a;border:1px solid #1d4a52;border-radius:99px;padding:2px 10px;color:#5eead4;font-size:11px;white-space:nowrap}
+#host{color:#7fa5aa;font-size:11px}
+#st{font-size:12px;color:#cfe8ea;background:#ffffff0a;border:1px solid #ffffff12;border-radius:10px;padding:6px 10px;margin:8px 0 0;min-height:30px}
+input[type=file]{max-width:100%;font-size:12px;color:#cfe8ea}
+input[type=file]::file-selector-button{margin-right:8px;height:34px;padding:0 10px;border-radius:9px;border:1px solid #1e4b55;background:#122f36;color:#a5f3fc;font-size:13px}
+#st.ok{color:#5eead4}#st.err{color:#fca5a5}
+.dial{display:flex;align-items:center;gap:12px;margin:10px 0;background:#ffffff0a;border:1px solid #ffffff14;border-radius:18px;padding:10px 12px}
+.ring{position:relative;width:112px;height:112px;flex:none}
+.ring svg{width:112px;height:112px;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:10}
+.trk{stroke:#ffffff14}
+#ringp{stroke:#2dd4bf;stroke-linecap:round;stroke-dasharray:301.6;stroke-dashoffset:160}
+.cv{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.cv b{font-size:26px;line-height:1;font-variant-numeric:tabular-nums}
+.cv small{font-size:10.5px;color:#82a6ab;margin-top:3px}
+.dctl{flex:1;min-width:0}
+.dctl .l{display:flex;justify-content:space-between;color:#9fc3c8;font-size:12px;gap:6px}
+.dctl .b{display:flex;gap:8px;margin-top:8px}
+.dctl .b button{flex:1;height:40px;border-radius:11px;background:#122f36;color:#a5f3fc;border:1px solid #1e4b55;font-size:18px;padding:0;min-height:40px}
+.dctl .b button.boost{background:#134e4a;color:#99f6e4;border-color:#115e59;font-size:12.5px}
+.sro{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 10px}
+.tiles button{height:56px;border-radius:14px;background:#ffffff0a;border:1px solid #ffffff14;color:#cfe8ea;font-size:13px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:0}
+.row .p{width:auto;flex:1 1 150px}
+.tiles i{font-style:normal;font-size:16px;line-height:1}
+.tiles button:disabled{opacity:.5}
+nav.tabs{display:flex;gap:6px;background:#ffffff0a;border:1px solid #ffffff12;border-radius:13px;padding:4px;margin:0 0 10px}
+nav.tabs a{flex:1;text-align:center;padding:7px 0;color:#8fb3b8;font-size:13.5px;border-radius:9px;text-decoration:none;min-height:34px;display:flex;align-items:center;justify-content:center}
+nav.tabs a.on{background:#134e4a;color:#99f6e4}
 section{display:none}section.on{display:block}
-.acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:4px;margin:4px 0 0}
-.acts.c2{grid-template-columns:repeat(auto-fit,minmax(120px,1fr))}
-.acts.hide{display:none}
-h2{font-size:14px;margin:8px 0 2px;color:#9ad}
-h2:first-child{margin-top:0}
-textarea,input[type=text]{width:100%;font-size:14px;padding:6px 8px;box-sizing:border-box;border-radius:6px;border:1px solid #444;background:#1c1c1c;color:#eee;min-height:34px}
-textarea{height:40px;resize:none}
-.row{display:flex;gap:6px;align-items:center;margin:6px 0;flex-wrap:wrap}
-button{padding:6px 10px;font-size:14px;border-radius:6px;border:0;background:#2d7ef7;color:#fff;min-width:0;min-height:34px}
-button.gray{background:#444}button:disabled{opacity:.5}
-.row2{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;margin:6px 0}
-.f{display:grid;grid-template-columns:auto 1fr;gap:6px;align-items:center;font-size:14px;min-width:0}
+textarea,input[type=text]{width:100%;font-size:14px;padding:8px 10px;border-radius:10px;border:1px solid #16373f;background:#08171c;color:#e6f2f3;min-height:40px}
+textarea{height:46px;resize:none}
+.row{display:flex;gap:6px;align-items:center;margin:8px 0 0;flex-wrap:wrap}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px 10px;margin:8px 0 0}
+.f{display:grid;grid-template-columns:auto 1fr;gap:6px;align-items:center;font-size:13px;color:#9fc3c8;min-width:0}
 .f>*{min-width:0}
 .f>*:nth-child(2){width:100%}
 .ctl{display:flex;align-items:center;gap:6px;min-width:0}
 .ctl input[type=range]{flex:1;min-width:60px}
-input[type=color]{width:44px;height:34px;border:0;background:none;padding:0}
-input[type=number]{width:72px;height:34px;background:#1c1c1c;color:#eee;border:1px solid #444;border-radius:5px;padding:0 6px;font-size:14px}
-input[type=checkbox]{width:20px;height:20px;margin:0}
-input[type=radio]{width:20px;height:20px;margin:0}
-input[type=range]{flex:1;min-width:90px;height:32px;-webkit-appearance:none;appearance:none;background:transparent;margin:0}
-input[type=range]::-webkit-slider-runnable-track{height:8px;background:#333;border-radius:4px}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#2d7ef7;margin-top:-7px}
-input[type=range]::-moz-range-track{height:8px;background:#333;border-radius:4px}
-input[type=range]::-moz-range-thumb{width:22px;height:22px;border:0;border-radius:50%;background:#2d7ef7}
-select{height:34px;background:#1c1c1c;color:#eee;border:1px solid #444;border-radius:5px;padding:0 6px;font-size:14px;min-width:96px}
-label{font-size:14px;display:flex;align-items:center;gap:6px}
-#st{font-size:12px;min-height:16px;padding:2px 0;color:#9ad}
-#st.ok{color:#4ade80}#st.err{color:#f87171}
-details.adv{margin:6px 0;border:1px solid #333;border-radius:6px;padding:0 7px}
-details.adv summary{font-size:12px;color:#9ad;cursor:pointer;padding:5px 0}
-#stage,#gstage{position:relative;box-sizing:border-box;width:min(100%,60vh);aspect-ratio:2/1;max-height:none;margin:0 auto;overflow:hidden;background:#000;
- box-shadow:inset 0 0 0 2px #2d7ef7;border-radius:8px;touch-action:none;overscroll-behavior:contain;user-select:none;
- display:none}                    /* nothing before a file is picked; #gstage is the GIF 2:1 preview */
+button{padding:6px 12px;font-size:14px;min-height:40px;border-radius:11px;border:1px solid #1e4b55;background:#122f36;color:#a5f3fc;min-width:0}
+button.p{background:linear-gradient(90deg,#14b8a6,#5eead4);color:#04261d;font-weight:700;border:0;height:50px;font-size:15px;width:100%;border-radius:14px}
+button:disabled{opacity:.45}
+select{height:38px;background:#08171c;color:#e6f2f3;border:1px solid #16373f;border-radius:10px;padding:0 8px;font-size:14px;min-width:96px}
+input[type=color]{width:44px;height:38px;border:1px solid #16373f;border-radius:10px;background:#08171c;padding:2px}
+input[type=number]{width:76px;height:38px;background:#08171c;color:#e6f2f3;border:1px solid #16373f;border-radius:10px;padding:0 8px;font-size:14px}
+input[type=checkbox],input[type=radio]{width:20px;height:20px;margin:0;accent-color:#2dd4bf}
+input[type=range]{flex:1;min-width:90px;height:32px;accent-color:#2dd4bf;margin:0}
+label{font-size:13px;display:flex;align-items:center;gap:6px;color:#9fc3c8}
+.step{background:#ffffff0a;border:1px solid #ffffff12;border-radius:14px;padding:10px 12px;margin-bottom:10px}
+.step .n{display:flex;align-items:center;gap:7px;font-size:12px;color:#99f6e4;margin-bottom:8px}
+.step .n i{width:18px;height:18px;border-radius:50%;background:#134e4a;display:inline-flex;align-items:center;justify-content:center;font-style:normal;font-size:10.5px;color:#a7f3d0}
+.small{font-size:12px;color:#9fc3c8}
+.hint{font-size:11.5px;color:#8fb3b8;margin:6px 0}
+.hint.ok{color:#5eead4}.hint.err{color:#fca5a5}
+details.adv{margin:8px 0 0;border:1px solid #16373f;border-radius:12px;padding:0 10px;background:#ffffff05}
+details.adv summary{font-size:12.5px;color:#9fc3c8;cursor:pointer;padding:8px 0}
+#stage,#gstage{position:relative;width:min(100%,60vh);aspect-ratio:2/1;max-height:none;margin:8px auto;overflow:hidden;background:#000;
+ box-shadow:inset 0 0 0 2px #2dd4bf;border-radius:10px;touch-action:none;overscroll-behavior:contain;user-select:none;display:none}
 #stage.on,#gstage.on{display:block}
 #src,#gsrc{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;pointer-events:none}
 #grid{position:absolute;inset:0;pointer-events:none;
- background-image:linear-gradient(to right,rgba(255,255,255,.18) 1px,transparent 1px),
-                  linear-gradient(to bottom,rgba(255,255,255,.18) 1px,transparent 1px);
+ background-image:linear-gradient(to right,rgba(255,255,255,.18) 1px,transparent 1px),linear-gradient(to bottom,rgba(255,255,255,.18) 1px,transparent 1px);
  background-size:12.5% 25%;box-shadow:inset 0 0 0 1px rgba(255,255,255,.35)}
-#tprev{width:min(100%,208px);height:auto;aspect-ratio:2/1;background:#000;border:1px solid #333;
- border-radius:6px;image-rendering:pixelated}
-#prev{width:min(100%,256px);height:auto;aspect-ratio:2/1;display:block;margin:0 auto;background:#000;border:1px solid #333;
- border-radius:6px;image-rendering:pixelated}
-.small{font-size:12px;color:#9ad}
-@media (max-height:660px){footer{display:none}}
-@media (max-height:600px){#tprev{width:192px;height:96px}#prev{width:min(100%,192px)}textarea{height:26px}h2{display:none}footer{display:none}}
-.hint{font-size:11px;color:#888;margin:4px 0}
-.hint.ok{color:#4ade80}.hint.err{color:#f87171}
-#gprog{height:6px;background:#1c1c1c;border:1px solid #333;border-radius:4px;overflow:hidden;margin:4px 0}
-#gprog i{display:block;height:100%;width:0;background:#2d7ef7;transition:width .1s linear}
-button:disabled{opacity:.45}
+#tprev{width:min(100%,208px);height:auto;aspect-ratio:2/1;background:#000;border:1px solid #16373f;border-radius:8px;image-rendering:pixelated;display:block;margin:8px auto}
+#prev{width:min(100%,256px);height:auto;aspect-ratio:2/1;display:block;margin:8px auto;background:#000;border:1px solid #16373f;border-radius:8px;image-rendering:pixelated}
+#gprog{height:8px;background:#08171c;border:1px solid #16373f;border-radius:5px;overflow:hidden;margin:8px 0}
+#gprog i{display:block;height:100%;width:0;background:#2dd4bf;transition:width .1s linear}
+footer{text-align:center;font-size:11px;color:#6b8f94;padding:6px 0 2px}
 </style></head><body>
-<div id="gbar">
- <div class="r">
-  <input type="range" id="br" min="0" max="128" value="60" oninput="setBright(this.value)" onchange="setBright(this.value)">
-  <button class="gray" id="bboost" onclick="boost()">提升</button>
-  <button class="gray" onclick="clearScreen()">黑屏</button>
-  <button class="gray" onclick="stopAll()">停止</button>
-  <button class="gray" id="breboot" onclick="rebootDev()">重启</button>
- </div>
- <div class="r">
-  <span class="small">亮度 <b id="brv">60</b>/<span id="brcap">128</span></span>
-  <span class="small" id="eff">≈-- A</span>
-  <span id="gstat">—</span>
- </div>
-</div>
+<div id="app">
 <header id="top">
- <div class="row1"><h1>P2.5 128x64 <span id="pb" class="small">build __BUILD__</span></h1>
-  <nav><a id="n-text" href="/">文字</a><a id="n-image" href="/image.html">图片</a></nav></div>
- <div class="acts" id="act-text">
-  <button onclick="send()">发送文本</button>
-  <button onclick="notify()">发送通知</button>
-  <button onclick="marquee()">开始滚动</button>
+ <div class="top"><span class="on">● 在线</span><span id="gstat">—</span><span id="host">addr</span><span class="chip" id="gmode">待机</span></div>
+ <div id="st">就绪</div>
+ <div class="dial">
+  <div class="ring">
+   <svg viewBox="0 0 112 112"><circle class="trk" cx="56" cy="56" r="48"/><circle id="ringp" cx="56" cy="56" r="48"/></svg>
+   <div class="cv"><b id="brv">60</b><small>亮度 / <span id="brcap">128</span></small></div>
+  </div>
+  <div class="dctl">
+   <div class="l"><span>亮度（步进 5）</span><span id="eff">≈-- A</span></div>
+   <div class="b">
+    <button type="button" onclick="stepBright(-5)" aria-label="亮度减">−</button>
+    <button type="button" onclick="stepBright(5)" aria-label="亮度加">＋</button>
+    <button type="button" class="boost" id="bboost" onclick="boost()">提升</button>
+   </div>
+   <input class="sro" type="range" id="br" min="0" max="128" value="60" oninput="setBright(this.value)" onchange="setBright(this.value)" aria-label="亮度">
+  </div>
  </div>
- <div class="acts c2 hide" id="act-image">
-  <button id="bsend" onclick="sendImage()">发送视窗内容 → 128x64</button>
-  <button class="gray" onclick="setFit()">适应 (cover)</button>
-  <button class="gray" onclick="setOneToOne()">原图 1:1</button>
-  <button class="gray" onclick="setFit()">重置</button>
+ <div class="tiles">
+  <button type="button" onclick="clearScreen()"><i>▣</i>黑屏</button>
+  <button type="button" onclick="stopAll()"><i>■</i>停止</button>
+  <button type="button" id="breboot" onclick="rebootDev()"><i>↻</i>重启</button>
  </div>
- <div id="st">addr <span id="host"></span></div>
+ <nav class="tabs"><a id="n-text" href="/">文字</a><a id="n-image" href="/image.html">图片</a><a id="n-anim" href="/#anim">动图</a></nav>
 </header>
 <main id="body">
 <section id="v-text">
- <h2>通知（队列 8）</h2>
- <textarea id="ntxt" placeholder="通知内容，例如：开会 10:30 会议室 A"></textarea>
- <div class="row2">
-  <label class="f"><span>颜色</span><input type="color" id="ncol" value="#ffffff"></label>
-  <label class="f"><span>对齐</span><select id="nalign"><option value="center">居中</option><option value="left">左对齐</option></select></label>
- </div>
- <h2>滚动字幕</h2>
- <input type="text" id="mtxt" placeholder="滚动内容">
- <div class="row2">
-  <label class="f"><span>颜色</span><input type="color" id="mcol" value="#00ffff"></label>
-  <label class="f"><span>速度</span><select id="mspeed"><option value="20">20 ms/px 快</option><option value="40" selected>40 ms/px</option><option value="80">80 ms/px</option><option value="160">160 ms/px</option><option value="240">240 ms/px 慢</option></select></label>
- </div>
- <h2>静态文本</h2>
- <textarea id="txt" placeholder="多行文本，\n 换行"></textarea>
- <div class="row2">
-  <label class="f"><span>颜色</span><input type="color" id="col" value="#ffffff"></label>
-  <label class="f"><span>对齐</span><select id="align"><option value="left">左</option><option value="center" selected>中</option><option value="right">右</option></select></label>
- </div>
- <details class="adv"><summary>高级：行距 / 最多行 / 横向滚动</summary>
+ <div class="step">
+  <div class="n"><i>1</i>通知（队列 8）</div>
+  <textarea id="ntxt" placeholder="通知内容，例如：开会 10:30 会议室 A"></textarea>
   <div class="row2">
-   <label class="f"><span>停留</span><input type="number" id="nhold" value="3000" min="500" max="10000" step="500"></label>
-   <label class="f"><span>字号</span><select id="tsize"><option value="1" selected>1x 16px</option><option value="2">2x 32px</option><option value="3">3x 48px</option></select></label>
-   <label class="f"><span>滚动循环</span><input type="checkbox" id="mloop" checked></label>
-   <label class="f"><span>行距</span><select id="line"><option>16</option><option selected>18</option><option>20</option><option>24</option></select></label>
-   <label class="f"><span>最多行</span><select id="maxl"><option>2</option><option>3</option><option selected>4</option></select></label>
-   <label class="f"><span>字号行距</span><select id="tline"><option value="0" selected>自动</option><option value="16">16</option><option value="18">18</option><option value="24">24</option></select></label>
-   <label class="f"><span>横向滚动</span><input type="checkbox" id="scroll"></label>
-   <label class="f"><span>速度</span><select id="speed"><option>20</option><option selected>40</option><option>80</option><option>160</option></select></label>
-   <label class="f"><span>循环</span><input type="checkbox" id="loop" checked></label>
+   <label class="f"><span>颜色</span><input type="color" id="ncol" value="#ffffff"></label>
+   <label class="f"><span>对齐</span><select id="nalign"><option value="center">居中</option><option value="left">左对齐</option></select></label>
   </div>
-  <div class="small" id="tinfo">预览按设备换行规则绘制</div>
- </details>
- <div class="row"><canvas id="tprev" width="128" height="64"></canvas></div>
+  <div class="row"><button type="button" onclick="notify()">发送通知</button></div>
+ </div>
+ <div class="step">
+  <div class="n"><i>2</i>滚动字幕</div>
+  <input type="text" id="mtxt" placeholder="滚动内容">
+  <div class="row2">
+   <label class="f"><span>颜色</span><input type="color" id="mcol" value="#00ffff"></label>
+   <label class="f"><span>速度</span><select id="mspeed"><option value="20">20 ms/px 快</option><option value="40" selected>40 ms/px</option><option value="80">80 ms/px</option><option value="160">160 ms/px</option><option value="240">240 ms/px 慢</option></select></label>
+  </div>
+  <div class="row"><button type="button" onclick="marquee()">开始滚动</button></div>
+ </div>
+ <div class="step">
+  <div class="n"><i>3</i>静态文本</div>
+  <textarea id="txt" placeholder="多行文本，\n 换行"></textarea>
+  <div class="row2">
+   <label class="f"><span>颜色</span><input type="color" id="col" value="#ffffff"></label>
+   <label class="f"><span>对齐</span><select id="align"><option value="left">左</option><option value="center" selected>中</option><option value="right">右</option></select></label>
+  </div>
+  <canvas id="tprev" width="128" height="64"></canvas>
+  <details class="adv"><summary>高级：行距 / 最多行 / 字号 / 横向滚动</summary>
+   <div class="row2">
+    <label class="f"><span>停留</span><input type="number" id="nhold" value="3000" min="500" max="10000" step="500"></label>
+    <label class="f"><span>字号</span><select id="tsize"><option value="1" selected>1x 16px</option><option value="2">2x 32px</option><option value="3">3x 48px</option></select></label>
+    <label class="f"><span>滚动循环</span><input type="checkbox" id="mloop" checked></label>
+    <label class="f"><span>行距</span><select id="line"><option>16</option><option selected>18</option><option>20</option><option>24</option></select></label>
+    <label class="f"><span>最多行</span><select id="maxl"><option>2</option><option>3</option><option selected>4</option></select></label>
+    <label class="f"><span>字号行距</span><select id="tline"><option value="0" selected>自动</option><option value="16">16</option><option value="18">18</option><option value="24">24</option></select></label>
+    <label class="f"><span>横向滚动</span><input type="checkbox" id="scroll"></label>
+    <label class="f"><span>速度</span><select id="speed"><option>20</option><option selected>40</option><option>80</option><option>160</option></select></label>
+    <label class="f"><span>循环</span><input type="checkbox" id="loop" checked></label>
+   </div>
+   <div class="small" id="tinfo">预览按设备换行规则绘制</div>
+  </details>
+  <div class="row"><button type="button" class="p" onclick="send()">发送文本</button></div>
+ </div>
 </section>
 <section id="v-image">
- <div class="row"><input type="file" id="file" accept="image/*"><span class="small" id="coords">拖图移动，捏合/滚轮缩放</span></div>
- <div id="stage" hidden><img id="src" alt=""><div id="grid"></div></div>
- <div class="row2">
-  <label class="f"><span>缩放</span><span class="ctl"><input type="range" id="zoom" min="100" max="300" value="100"><span class="small" id="zoomv">100%</span></span></label>
-  <label class="f"><span>风格</span><select id="istyle"><option value="none" selected>1:1 原样</option><option value="photo">photo</option><option value="pixel">pixel</option><option value="mono">mono</option><option value="duo">duo</option></select></label>
- </div>
- <details class="adv"><summary>高级：量化参数 / 亮度对比 / duo 配色</summary>
-  <div class="row2">
-   <label class="f"><span>块</span><select id="iblocks"><option>1</option><option selected>2</option><option>4</option></select></label>
-   <label class="f"><span>级</span><select id="ilevels"><option>2</option><option>4</option><option selected>6</option><option>8</option><option>16</option><option>32</option></select></label>
-   <label class="f"><span>抖动</span><input type="checkbox" id="idither" checked></label>
-   <label class="f"><span>反色</span><input type="checkbox" id="invert"></label>
-   <label class="f"><span>亮度</span><input type="number" id="ibri" value="0" min="-100" max="100" step="5"></label>
-   <label class="f"><span>对比</span><input type="number" id="icontrast" value="0" min="-100" max="100" step="5"></label>
-   <label class="f"><span>duo 前景</span><input type="color" id="ifg" value="#ffffff"></label>
-   <label class="f"><span>duo 背景</span><input type="color" id="ibg" value="#000000"></label>
+ <div class="step">
+  <div class="n"><i>1</i>选择图片</div>
+  <div class="row"><input type="file" id="file" accept="image/*"><span class="small" id="coords">拖图移动，捏合/滚轮缩放</span></div>
+  <div id="stage" hidden><img id="src" alt=""><div id="grid"></div></div>
+  <div class="row">
+   <button type="button" onclick="setFit()">适应 (cover)</button>
+   <button type="button" onclick="setOneToOne()">原图 1:1</button>
+   <button type="button" onclick="setFit()">重置</button>
   </div>
- </details>
- <div class="row"><canvas id="prev" width="128" height="64"></canvas></div>
- <div class="hint">1:1=视窗内容直缩 128×64；photo/pixel 量化；duo 两色；mono 黑白。</div>
- <details class="adv" id="gbox"><summary>动图（GIF → 视窗构图 → 上传播放）</summary>
+  <div class="row2">
+   <label class="f"><span>缩放</span><span class="ctl"><input type="range" id="zoom" min="100" max="300" value="100"><span class="small" id="zoomv">100%</span></span></label>
+   <label class="f"><span>风格</span><select id="istyle"><option value="none" selected>1:1 原样</option><option value="photo">photo</option><option value="pixel">pixel</option><option value="mono">mono</option><option value="duo">duo</option></select></label>
+  </div>
+  <details class="adv"><summary>高级：量化参数 / 亮度对比 / duo 配色</summary>
+   <div class="row2">
+    <label class="f"><span>块</span><select id="iblocks"><option>1</option><option selected>2</option><option>4</option></select></label>
+    <label class="f"><span>级</span><select id="ilevels"><option>2</option><option>4</option><option selected>6</option><option>8</option><option>16</option><option>32</option></select></label>
+    <label class="f"><span>抖动</span><input type="checkbox" id="idither" checked></label>
+    <label class="f"><span>反色</span><input type="checkbox" id="invert"></label>
+    <label class="f"><span>亮度</span><input type="number" id="ibri" value="0" min="-100" max="100" step="5"></label>
+    <label class="f"><span>对比</span><input type="number" id="icontrast" value="0" min="-100" max="100" step="5"></label>
+    <label class="f"><span>duo 前景</span><input type="color" id="ifg" value="#ffffff"></label>
+    <label class="f"><span>duo 背景</span><input type="color" id="ibg" value="#000000"></label>
+   </div>
+  </details>
+  <canvas id="prev" width="128" height="64"></canvas>
+  <div class="hint">1:1=视窗内容直缩 128×64；photo/pixel 量化；duo 两色；mono 黑白。</div>
+  <div class="row"><button type="button" class="p" id="bsend" onclick="sendImage()">发送视窗内容 → 128x64</button></div>
+ </div>
+</section>
+<section id="v-anim">
+ <div class="step" id="gbox">
+  <div class="n"><i>1</i>选择 GIF</div>
   <div class="row"><input type="file" id="gfile" accept="image/gif"></div>
   <div class="row">
    <label><input type="radio" name="gmode" value="cover" checked onchange="gSetMode('cover')">填满</label>
@@ -1753,44 +1774,49 @@ button:disabled{opacity:.45}
    <label><input type="radio" name="gmode" value="stretch" onchange="gSetMode('stretch')">拉伸</label>
   </div>
   <div class="row">
-   <button class="gray" onclick="gSetRot(-90)">↺ 90°</button>
-   <button class="gray" onclick="gSetRot(180)">180°</button>
-   <button class="gray" onclick="gSetRot(90)">↻ 90°</button>
-   <button class="gray" onclick="gSetRot(0)">0°</button>
+   <button type="button" onclick="gSetRot(-90)">↺ 90°</button>
+   <button type="button" onclick="gSetRot(180)">180°</button>
+   <button type="button" onclick="gSetRot(90)">↻ 90°</button>
+   <button type="button" onclick="gSetRot(0)">0°</button>
   </div>
   <div id="gstage" hidden><canvas id="gsrc"></canvas></div>
   <div class="row">
-   <button class="gray" onclick="gSetFit()">适应 (cover)</button>
-   <button class="gray" onclick="gSetOneToOne()">原图 1:1</button>
-   <button class="gray" onclick="gSetZoom(100)">重置</button>
+   <button type="button" onclick="gSetFit()">适应 (cover)</button>
+   <button type="button" onclick="gSetOneToOne()">原图 1:1</button>
+   <button type="button" onclick="gSetZoom(100)">重置</button>
   </div>
   <div class="row"><label>缩放 <input type="range" id="gzoom" min="100" max="300" value="100" oninput="gSetZoom(this.value)"><span class="small" id="gzoomv">100%</span></label></div>
   <div class="row">
-   <button id="bgif" onclick="gifPlay()">上传播放</button>
-   <button class="gray" id="bgifstop" onclick="gifStop()">停止</button>
+   <button type="button" class="p" id="bgif" onclick="gifPlay()">上传播放</button>
+   <button type="button" id="bgifstop" onclick="gifStop()">停止</button>
   </div>
   <div id="gprog"><i></i></div>
   <div class="small" id="gcoords">—</div>
   <div class="small" id="ginfo">未选 GIF</div>
   <div class="hint" id="gmsg">128×64 RGB565 · 每帧 16384 B</div>
   <div class="small" id="gcap">设备上限 <b id="gcapN">–</b> 帧</div>
- </details>
+ </div>
 </section>
 </main>
 <footer>P2.5 128×64 · ESP32-S3 N16R8 · AGC 预算可在串口用 pwr 调整</footer>
+</div>
 <script>
 const VIEW="__VIEW__";
-const VIEWS=["text","image"];
+const VIEWS=["text","image","anim"];
+function viewFromLoc(){
+  const h=location.hash.replace('#','');
+  if(VIEWS.indexOf(h)>=0) return h;
+  const p=location.pathname.replace(/^\//,'').replace(/\.html$/,'');
+  return (p===''||p==='text'||VIEWS.indexOf(p)<0)?'text':p;
+}
 function showView(v){
   if(VIEWS.indexOf(v)<0) v="text";
   VIEWS.forEach(n=>{
     const s=document.getElementById('v-'+n), a=document.getElementById('n-'+n);
     if(s) s.classList.toggle('on', n===v);
     if(a) a.classList.toggle('on', n===v);
-    const act=document.getElementById('act-'+n); if(act) act.classList.toggle('hide', n!==v);
   });
   pageCheck();
-  if(v==='image' && typeof drawTextPreview!=='undefined'){}
 }
 function pageCheck(){
   const m=document.getElementById('body');
@@ -1802,23 +1828,21 @@ function pageCheck(){
   }
 }
 window.addEventListener('resize',pageCheck);
-showView(VIEW);
+showView(viewFromLoc());
 document.querySelectorAll('nav a').forEach(a=>{
   a.addEventListener('click',ev=>{
     ev.preventDefault();
     const v=a.id.replace('n-','');
     showView(v);
-    history.pushState({v:v},'', '/'+(v==='text'?'':v+'.html'));
+    history.pushState({v:v},'', v==='anim'?'/#anim':(v==='text'?'/':'/'+v+'.html'));
   });
 });
-window.addEventListener('popstate',()=>{
-  const p=location.pathname.replace(/^\//,'').replace(/\.html$/,'');
-  showView(p===''||p==='text'?'text':p);
-});
-/* route self-check: every nav target must answer 200, otherwise warn on screen */
+window.addEventListener('popstate',()=>showView(viewFromLoc()));
+window.addEventListener('hashchange',()=>showView(viewFromLoc()));
+/* route self-check: nav targets that exist on the firmware must answer 200 */
 (async()=>{
   const bad=[];
-  for(const v of VIEWS){
+  for(const v of ['text','image']){
     const url='/'+(v==='text'?'':v+'.html');
     try{ const r=await fetch(url,{method:'HEAD'}); if(!r.ok) bad.push(url+':'+r.status); }
     catch(e){ bad.push(url+':ERR'); }
@@ -1928,8 +1952,20 @@ async function clearScreen(){
   const r=await call('/clear',{method:'POST'});
   show(r.ok?'已清屏':('清屏失败 HTTP '+r.code),r.ok);
 }
-async function setBright(v){
+function syncDial(){
+  const br=document.getElementById('br'), v=+br.value, mx=Math.max(1,+br.max||128);
   document.getElementById('brv').textContent=v;
+  document.getElementById('brcap').textContent=mx;
+  const C=301.6, el=document.getElementById('ringp');
+  el.style.strokeDasharray=C;
+  el.style.strokeDashoffset=(C*(1-Math.min(1,v/mx))).toFixed(1);
+}
+function stepBright(d){
+  const br=document.getElementById('br');
+  setBright(Math.max(0,Math.min(+br.max||128,(+br.value||0)+d)));
+}
+async function setBright(v){
+  document.getElementById('br').value=v; syncDial();
   const r=await call('/bright?n='+v,{method:'POST'});
   if(r.ok){ show('亮度 '+v,true); powerTick(); }
   else if(r.code===400) show('亮度 '+v+' 被拒绝：'+r.text.replace(/\n/g,'')+'（点「临时提升」）',false);
@@ -1955,8 +1991,10 @@ async function powerTick(){
     document.getElementById('eff').textContent=ampText(j.est_mA);
     document.getElementById('brcap').textContent=capNow;
     document.getElementById('gstat').textContent=
-      (j.ip||'—')+' · '+(j.build||'')+' · '+(j.rssi?j.rssi+'dBm':'—')+
-      ' · Q'+j.queue+' · '+(j.mode==='anim'?'动图':j.mode==='marquee'?'滚动':j.mode==='notify'?'通知':'待机');
+      (j.ip||'—')+' · '+(j.rssi?j.rssi+'dBm':'—')+' · '+(j.build||'');
+    document.getElementById('gmode').textContent=
+      j.mode==='anim'?'动图播放':j.mode==='marquee'?'滚动中':j.mode==='notify'?'通知':'待机';
+    syncDial();
     const bb=document.getElementById('bboost');
     bb.textContent = boostLeft>0 ? ('提升中 '+boostLeft+'s') : '提升';
     if(boostLeft>0){ bb.disabled=true; }
@@ -2001,6 +2039,7 @@ async function rebootDev(){
   },2000);
 }
 setInterval(powerTick,3000);
+syncDial();
 powerTick();
 
 /* ---------------- image view: fixed 2:1 viewport, pan/zoom the IMAGE ---------------- */
@@ -2263,7 +2302,7 @@ function gSetMsg(t,ok){ gMsg.textContent=t; gMsg.className='hint '+(ok?'ok':'err
 function gSetBusy(b){
   gBusy=b;
   ['bsend'].forEach(id=>{ const e=document.getElementById(id); if(e) e.disabled=b; });
-  document.querySelectorAll('#act-text button').forEach(e=>{ e.disabled=b; });
+  document.querySelectorAll('#v-text button,#v-image button').forEach(e=>{ e.disabled=b; });
   gBtn.disabled=b;
 }
 
