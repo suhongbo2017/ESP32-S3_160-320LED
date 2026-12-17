@@ -105,11 +105,13 @@ driver SHIFTREG | brightness 60 | min refresh 60 Hz | double buffer
   - `font.bin` **770,112 B** = 24,066 个 **GBK** 槽位 × 32 B（16 行 × 2 B，MSB 在左）；槽位号
     `idx = (lead-0x81)*191 + (trail-0x40)`（lead 0x81..0xFE = 126，trail 0x40..0xFE = 191；0x7F 非法，槽位保持全 0）；
   - `src/gbk_table.h`：**21,791** 条 `{unicode, gbk}`（按 unicode 排序，固件二分查找）。
-- 烧字库到独立分区：分区表 `partitions.csv` 里是 `font, data, spiffs, 0x610000, 0xC0000`（768 KiB），
-  spiffs 后移到 `0x6D0000`（0x920000）。**烧写顺序**：
+- 烧字库到独立分区：分区表 `partitions.csv`（双 app 槽后）里是 **`font, data, spiffs, 0x510000, 0xC0000`**（768 KiB），
+  `app0 0x10000 0x280000`、`app1 0x290000 0x280000`、`spiffs 0x5D0000 0xA00000`、`coredump 0xFD0000 0x10000`。
+  固件按 label `"font"` 查找（`esp_partition_find_first(..., "font")`），改地址不用改代码；**旧地址 `0x610000` 已作废**。
+  **烧写顺序（换分区表必须一次性 USB 重烧全部）**：
   ```bash
-  pio run -t upload                                   # 先写 app + 分区表（含新 font 分区大小）
-  python -m esptool --chip esp32s3 --port COM4 --baud 921600 write_flash 0x610000 font.bin
+  pio run -t upload                                   # bootloader + 分区表 + app（app0）+ 其它镜像
+  python -m esptool --chip esp32s3 --port COM4 --baud 921600 write_flash 0x510000 font.bin
   ```
   （顺序反了也能跑，但必须先让分区表与新 font.bin 匹配，否则字模索引错位会显示随机笔画。）
 - 自检命令 `fontcheck <字符>`：串口打印该字的 unicode、GBK 码、槽位号，并把 16×16 点阵按 `#`/`.` 打成 16 行 ASCII art（不看屏也能核对字库）。
@@ -615,6 +617,52 @@ curl -s http://<设备IP>/api | grep cert_san       # 确认 SAN 已包含新地
 - `/status` 与 `/anim/status` 都带 `psram_free`；播放帧率封顶 12 fps（保证播放中 HTTP 仍 <100 ms）；
 - 100 帧 @12 fps ≈ 8 秒动画。**已知风险**：一版中间构建（22:04:22）在 100 帧上传时出现过 `poweron` 复位
   （供电峰值，非 panic）；供电改造（粗线共地 + 面板输入端 1000 µF）未做前，长时连续播放建议保守用 50 帧。
+
+
+## WiFi 烧录 /update（双 app 分区 + 浏览器 OTA）
+
+分区表 `partitions.csv`（16 MB，无重叠、16 字节对齐）：
+
+| 名称 | 类型 | 子类型 | 偏移 | 大小 | 说明 |
+|---|---|---|---|---|---|
+| nvs | data | nvs | 0x9000 | 0x5000 | 配置（WiFi/静态 IP/亮度等） |
+| otadata | data | ota | 0xE000 | 0x2000 | 双槽选择 |
+| app0 | app | ota_0 | 0x10000 | 0x280000 | 应用槽 0（2.5 MB，固件 ~1.11 MB） |
+| app1 | app | ota_1 | 0x290000 | 0x280000 | 应用槽 1（2.5 MB） |
+| font | data | spiffs | 0x510000 | 0xC0000 | 字库（768 KB，新地址） |
+| spiffs | data | spiffs | 0x5D0000 | 0xA00000 | 9.5 MB，暂未使用 |
+| coredump | data | coredump | 0xFD0000 | 0x10000 | 核心转储 |
+
+**一次性 USB 烧录**（从旧单 app 分区表切换过来时必须做）：`pio run -t upload`（bootloader + 新分区表 + app0）
+→ `python -m esptool --chip esp32s3 --port COM4 --baud 921600 write_flash 0x510000 font.bin`（新字库位置；旧 `0x610000` 作废）。
+之后换固件只走 OTA，不再插线。
+
+接口（复用现有 80 端口 HTTP 服务，独立路由，不依赖主页面）：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /update` | 自包含单页（HTML/CSS/JS 内联）：当前 build、运行槽、备用槽大小、选 `firmware.bin`（只收 `.bin`）、上传进度条、成功后轮询直到 build 变化、失败显示服务端 JSON 原文 |
+| `GET /update/info` | `{"ok":true,"build":"p25-Dec  5 …","running_slot":"app0","next_slot":"app1","next_size":2621440,"apps":[{"name":"app0","size":…,"state":"running"},{"name":"app1","size":…,"state":"empty"}],"uploading":false}` |
+| `POST /update/upload` | `Content-Type: application/octet-stream` + `Content-Length`；边收边写进备用槽（每次 ≤4 KB，单缓冲） |
+
+行为：
+- 预检：页面本地查首字节 `0xE9`、大小 ≤ 备用槽；服务端无长度/0 → 400 `missing_content_length`；`> 备用槽` → **413** `{"ok":false,"error":"too_large","fw":N,"slot":M}` 且不 `esp_ota_begin`；
+- `esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES)` → 循环读 body → `esp_ota_write` → 每块 `esp_task_wdt_reset()`；
+- 约 10 s 无数据/长度不足 → `esp_ota_abort`，不动 boot 分区；`esp_ota_end` 校验失败 → **422** `image_invalid`（不再 abort）；
+- 只有成功才 `esp_ota_set_boot_partition(next)`，回 `{"ok":true,"slot":"app1","bytes":N,"reboot_in_ms":800}`，800 ms 后 `esp_restart()`；
+- 错误 JSON 统一 `{"ok":false,"error":"too_large|image_invalid|write_failed|no_space|timeout|missing_content_length|busy|set_boot_failed",...}`；
+- 不写 NVS（WiFi/静态 IP 保留）、不碰 font/spiffs；上传期间其它请求排队（单任务 httpd，第二个上传请求回 503 `busy`）；
+- 新固件从新槽启动后正常起；`/api` 的 build 与页面显示的 build 都取 `PAGE_BUILD`。
+
+PC 端脚本：`python tools/ota_push.py --host 192.168.99.38 --file .pio/build/esp32-s3-devkitc-1/firmware.bin`
+（`--host` 默认 `192.168.99.38`，打印进度和响应；支持 `--timeout`）。
+
+curl 例子：
+```bash
+curl -s http://192.168.99.38/update/info
+curl -X POST --data-binary @.pio/build/esp32-s3-devkitc-1/firmware.bin \
+     -H 'Content-Type: application/octet-stream' http://192.168.99.38/update/upload
+```
 
 ## 功耗与亮度
 

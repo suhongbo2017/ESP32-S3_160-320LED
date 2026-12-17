@@ -31,6 +31,8 @@
 #include <esp_system.h>
 #include <rom/rtc.h>
 #include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
+#include <esp_task_wdt.h>
 #include <esp32-hal-psram.h>
 #include "gbk_table.h"
 #include "ascii5x8.h"
@@ -3172,6 +3174,144 @@ static void httpSend(C &c, int code, const char *ctype, const char *body, size_t
   }
 }
 
+/* ============================ WiFi OTA (/update) ============================
+ * Independent of the main page: GET /update (self-contained page), GET /update/info,
+ * POST /update/upload (application/octet-stream + Content-Length, streamed in <=4 KB chunks into
+ * the standby OTA app slot). Only a verified image (esp_ota_end) makes the slot bootable; any
+ * failure or timeout aborts and leaves the boot partition untouched.
+ */
+static bool otaUploading = false;
+static uint32_t otaRebootAt = 0;
+
+static const char *otaSlotState(const esp_partition_t *p) {
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  if (run && !strcmp(run->label, p->label)) return "running";
+  esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
+  if (esp_ota_get_state_partition(p, &st) != ESP_OK) return "empty";
+  switch (st) {
+    case ESP_OTA_IMG_VALID:          return "valid";
+    case ESP_OTA_IMG_PENDING_VERIFY: return "pending_verify";
+    case ESP_OTA_IMG_INVALID:        return "invalid";
+    case ESP_OTA_IMG_ABORTED:        return "aborted";
+    case ESP_OTA_IMG_NEW:            return "new";
+    default:                          return "empty";
+  }
+}
+
+static void otaInfoJson(char *out, size_t outLen) {
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+  int n = snprintf(out, outLen,
+                   "{\"ok\":true,\"build\":\"%s\",\"running_slot\":\"%s\",\"next_slot\":\"%s\","
+                   "\"next_size\":%u,\"apps\":[",
+                   PAGE_BUILD, run ? run->label : "?", next ? next->label : "",
+                   next ? (unsigned)next->size : 0u);
+  bool first = true;
+  esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, nullptr);
+  while (it) {
+    const esp_partition_t *p = esp_partition_get(it);
+    if (p && p->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN && n > 0 && (size_t)n < outLen) {
+      n += snprintf(out + n, outLen - n, "%s{\"name\":\"%s\",\"size\":%u,\"state\":\"%s\"}",
+                    first ? "" : ",", p->label, (unsigned)p->size, otaSlotState(p));
+      first = false;
+    }
+    it = esp_partition_next(it);
+  }
+  esp_partition_iterator_release(it);
+  if (n > 0 && (size_t)n < outLen)
+    snprintf(out + n, outLen - n, "],\"uploading\":%s}\n", otaUploading ? "true" : "false");
+}
+
+template <class C>
+static void otaHandleUpload(C &c, size_t total) {
+  char body[256];
+  auto sendJson = [&](int code, const char *json) {
+    httpSend(c, code, "application/json", json, strlen(json), false, false);
+  };
+  if (otaUploading) { sendJson(503, "{\"ok\":false,\"error\":\"busy\"}"); return; }
+  if (total == 0) { sendJson(400, "{\"ok\":false,\"error\":\"missing_content_length\"}"); return; }
+  const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+  if (!next) { sendJson(500, "{\"ok\":false,\"error\":\"no_space\"}"); return; }
+  if (total > next->size) {
+    snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"too_large\",\"fw\":%u,\"slot\":%u}",
+             (unsigned)total, (unsigned)next->size);
+    sendJson(413, body);
+    return;
+  }
+  if (!reqInit()) { sendJson(500, "{\"ok\":false,\"error\":\"no_space\"}"); return; }
+  otaUploading = true;
+  esp_ota_handle_t handle = 0;
+  esp_err_t err = esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+  if (err != ESP_OK) {
+    otaUploading = false;
+    snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"no_space\",\"detail\":\"%s\"}", esp_err_to_name(err));
+    sendJson(500, body);
+    return;
+  }
+  Serial.printf("[OTA] upload start %u bytes -> %s\n", (unsigned)total, next->label);
+  size_t got = 0;
+  uint32_t lastData = millis();
+  const size_t CH = (size_t)REQ_BUF_SIZE < 4096u ? (size_t)REQ_BUF_SIZE : 4096u;
+  auto abortWith = [&](int code, const char *errName) {
+    esp_ota_abort(handle);
+    otaUploading = false;
+    snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\",\"got\":%u,\"expected\":%u}",
+             errName, (unsigned)got, (unsigned)total);
+    sendJson(code, body);
+  };
+  while (got < total) {
+    const int avail = c.available();
+    if (avail <= 0) {
+      if (!c.connected()) break;
+      if (millis() - lastData > 10000u) { abortWith(408, "timeout"); return; }
+      esp_task_wdt_reset();
+      delay(1);
+      continue;
+    }
+    size_t want = (size_t)avail;
+    if (want > CH) want = CH;
+    if (want > total - got) want = total - got;
+    const int n = c.read(reqBuf, want);
+    if (n <= 0) { delay(1); continue; }
+    lastData = millis();
+    err = esp_ota_write(handle, reqBuf, (size_t)n);
+    if (err != ESP_OK) {
+      Serial.printf("[OTA] write failed at %u: %s\n", (unsigned)got, esp_err_to_name(err));
+      abortWith(500, "write_failed");
+      return;
+    }
+    got += (size_t)n;
+    esp_task_wdt_reset();
+  }
+  if (got != total) {
+    Serial.printf("[OTA] short body %u/%u\n", (unsigned)got, (unsigned)total);
+    abortWith(400, "recv_failed");   /* connection dropped before Content-Length was met */
+    return;
+  }
+  /* esp_ota_end() frees the handle on every path - never abort after it. */
+  err = esp_ota_end(handle);
+  if (err != ESP_OK) {
+    Serial.printf("[OTA] image invalid: %s\n", esp_err_to_name(err));
+    otaUploading = false;
+    snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"image_invalid\",\"detail\":\"%s\"}", esp_err_to_name(err));
+    sendJson(422, body);
+    return;
+  }
+  err = esp_ota_set_boot_partition(next);
+  if (err != ESP_OK) {
+    otaUploading = false;
+    snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"set_boot_failed\",\"detail\":\"%s\"}", esp_err_to_name(err));
+    sendJson(500, body);
+    return;
+  }
+  otaUploading = false;
+  Serial.printf("[OTA] upload done %u bytes -> %s (boot slot), reboot in 800 ms\n", (unsigned)total, next->label);
+  snprintf(body, sizeof(body), "{\"ok\":true,\"slot\":\"%s\",\"bytes\":%u,\"reboot_in_ms\":800}",
+           next->label, (unsigned)total);
+  sendJson(200, body);
+  otaRebootAt = millis() + 800;
+}
+
 /* Strips the part headers/boundary from multipart/form-data; raw bodies pass through. */
 static void multipartPayload(const char *ctype, uint8_t *body, size_t &len) {
   if (!ctype || strncmp(ctype, "multipart/form-data", 19) != 0) return;
@@ -3228,6 +3368,48 @@ static void closeConn(TlsConn &c) { c.stop(); }
  * kept for another request, 0 when it was closed. There is no idle wait in here: the caller
  * parks the socket and polls it from loop(), so marquee/notify keep ticking and accepts never
  * queue behind somebody's idle keep-alive. tAcceptUs is the accept stamp for the timing log. */
+/* ---------- GET /update : self-contained OTA page (no dependency on the main page) ---------- */
+static const char kUpdatePage[] =
+"<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
+"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>P2.5 固件更新</title><style>"
+"body{font-family:system-ui,\"Microsoft YaHei\",sans-serif;margin:0;background:#0f1115;color:#e6e8eb;font-size:14px}"
+"header{padding:10px 14px;background:#151922;border-bottom:1px solid #232936}h1{margin:0;font-size:16px;font-weight:600}"
+"main{max-width:620px;margin:0 auto;padding:14px}"
+".card{background:#151922;border:1px solid #232936;border-radius:10px;padding:12px 14px;margin-bottom:12px}"
+".row{display:flex;justify-content:space-between;padding:3px 0;font-size:13px}.k{color:#8b94a5}.v{font-family:ui-monospace,Consolas,monospace}"
+"button{background:#2d7ef7;color:#fff;border:0;border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer}button:disabled{opacity:.45}"
+"input[type=file]{margin-right:8px;color:#e6e8eb}"
+"#bar{height:10px;background:#232936;border-radius:6px;overflow:hidden;margin:10px 0 4px}#fill{height:100%;width:0;background:#2d7ef7;transition:width .1s}"
+"#msg{white-space:pre-wrap;word-break:break-all;font-size:13px;margin-top:8px}#msg.ok{color:#4ade80}#msg.err{color:#f87171}"
+"</style></head><body><header><h1>ESP32 固件更新（WiFi OTA）</h1></header><main>"
+"<div class=\"card\" id=\"info\"><div class=\"row\"><span class=\"k\">正在读取…</span><span class=\"v\"></span></div></div>"
+"<div class=\"card\"><div><input type=\"file\" id=\"file\" accept=\".bin\"><button id=\"go\">上传并重启</button></div>"
+"<div id=\"bar\"><div id=\"fill\"></div></div><div id=\"msg\">选择 firmware.bin 后点击上传。固件写入备用槽，写完自动重启；失败或中途断电仍从当前槽启动。</div></div>"
+"</main><script>"
+"var $=function(id){return document.getElementById(id)},info=null,uploading=false,timer=null,oldBuild=null;"
+"function fmt(n){return (n/1024).toFixed(0)+' KB'}function setMsg(t,c){var m=$('msg');m.textContent=t;m.className=c||''}"
+"function render(j){info=j;var a=j.apps.map(function(x){return x.name+': '+x.state+' ('+fmt(x.size)+')'}).join('  |  ');"
+"$('info').innerHTML='<div class=\"row\"><span class=\"k\">当前 build</span><span class=\"v\">'+j.build+'</span></div>'"
+"+'<div class=\"row\"><span class=\"k\">运行槽</span><span class=\"v\">'+j.running_slot+'</span></div>'"
+"+'<div class=\"row\"><span class=\"k\">备用槽</span><span class=\"v\">'+j.next_slot+' · '+fmt(j.next_size)+'</span></div>'"
+"+'<div class=\"row\"><span class=\"k\">全部槽</span><span class=\"v\" style=\"font-size:11px\">'+a+'</span></div>';}"
+"function load(){return fetch('/update/info').then(function(r){return r.json()}).then(render)}"
+"function check(f){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){var b=new Uint8Array(fr.result);res(b.length?b[0]:0)};fr.onerror=function(){rej(new Error('读取失败'))};fr.readAsArrayBuffer(f.slice(0,16))})}"
+"$('go').onclick=function(){if(uploading)return;var f=$('file').files[0];if(!f){setMsg('请先选择 .bin 文件','err');return}"
+"if(!/\\.bin$/i.test(f.name)){setMsg('只接受 .bin 文件','err');return}if(!info){setMsg('还没读到设备信息，稍后再试','err');return}"
+"if(f.size>info.next_size){setMsg('文件 '+f.size+' 字节，超过备用槽 '+info.next_size+' 字节，已取消上传','err');return}"
+"check(f).then(function(m){if(m!==0xE9){setMsg('不是 ESP 应用镜像（首字节 0x'+m.toString(16)+'，应为 0xe9），已取消上传','err');return}"
+"var xhr=new XMLHttpRequest();uploading=true;$('go').disabled=true;$('fill').style.width='0%';oldBuild=info.build;setMsg('上传中… 0 / '+f.size+' 字节','');"
+"xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=e.loaded/e.total;$('fill').style.width=(p*100).toFixed(1)+'%';setMsg('上传中… '+e.loaded+' / '+e.total+' 字节 ('+(p*100).toFixed(1)+'%)','')}};"
+"xhr.onload=function(){uploading=false;$('go').disabled=false;if(xhr.status===200){$('fill').style.width='100%';setMsg('已写入，重启中…','ok');waitReboot()}"
+"else{var t=xhr.responseText;try{t=JSON.stringify(JSON.parse(t))}catch(_){} $('fill').style.width='0%';setMsg('上传失败（HTTP '+xhr.status+'）：'+t+'\\n原固件未改动，设备仍从 '+oldBuild+' 启动。','err')}};"
+"xhr.onerror=function(){uploading=false;$('go').disabled=false;$('fill').style.width='0%';setMsg('连接中断，上传未完成。原固件未改动，设备仍从 '+oldBuild+' 启动。','err')};"
+"xhr.open('POST','/update/upload',true);xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.send(f)}).catch(function(e){setMsg('错误：'+e.message,'err')})};"
+"function waitReboot(){if(timer)clearInterval(timer);timer=setInterval(function(){fetch('/update/info').then(function(r){return r.json()}).then(function(j){"
+"if(j.build!==oldBuild){clearInterval(timer);timer=null;render(j);setMsg('设备已重启，新 build：'+j.build+'（槽 '+j.running_slot+'）。','ok')}}).catch(function(){})},2000)}"
+"load();setInterval(function(){if(!uploading&&!timer)load().catch(function(){})},5000);"
+"</script></body></html>";
+
 template <class C>
 static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
   c.setTimeout(1500);
@@ -3290,6 +3472,13 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
     static const char noChunk[] = "chunked transfer-encoding not supported\n";
     httpSend(c, 400, "text/plain", noChunk, sizeof(noChunk) - 1, false, false);
     Serial.println("[HTTP] chunked rejected");
+    closeConn(c);
+    return 0;
+  }
+
+  /* WiFi OTA: the firmware body is streamed straight into the standby slot, never buffered whole. */
+  if (!strcmp(method, "POST") && !strcmp(path, "/update/upload")) {
+    otaHandleUpload(c, contentLength);
     closeConn(c);
     return 0;
   }
@@ -3392,6 +3581,13 @@ static int httpServeOne(C &c, bool tls, uint32_t tAcceptUs) {
              strstr(INDEX_HTML, "id=\"stage\"") ? "true" : "false",
              strstr(INDEX_HTML, "id=\"box\"") ? "true" : "false",
              WiFi.macAddress().c_str(), (unsigned)(millis() - boot_ms));
+  } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/update")) {
+    rtype = "text/html; charset=utf-8";
+    rawBody = kUpdatePage;
+    rawLen = strlen(kUpdatePage);
+  } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/update/info")) {
+    rtype = "application/json";
+    otaInfoJson(respBuf, RESPBUF_SIZE);
   } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/frame")) {
     /* The current panel as 128x64 RGB565 little-endian, exactly 16384 B: lets an external tool
      * check the pixels (e.g. that nothing is drawn below the text row, or that no stray dots
@@ -4396,6 +4592,10 @@ static void linkKeepAlive() {
 }
 
 void loop() {
+  if (otaRebootAt && (int32_t)(millis() - otaRebootAt) >= 0) {
+    Serial.println("[OTA] restarting into the new slot");
+    esp_restart();
+  }
   const uint32_t tLoop = micros();
   /* a boost window ends on its own; the cap and the brightness come back down with it */
   if (boostUntil && (int32_t)(millis() - boostUntil) >= 0) boostRevert("expired");
