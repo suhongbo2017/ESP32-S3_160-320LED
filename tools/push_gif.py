@@ -136,7 +136,7 @@ def to_rgb565(im):
 def describe(status, text):
     if status == 413:
         return ("device buffer full (HTTP 413): it can hold fewer frames than requested - "
-                "lower --max-frames and try again")
+                f"lower --max-frames and try again; device says {text or '<empty body>'}")
     if status == 0:
         return f"no answer from device: {text}"
     if status >= 400:
