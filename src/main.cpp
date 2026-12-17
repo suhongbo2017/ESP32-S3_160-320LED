@@ -1587,41 +1587,52 @@ static void jsonStatus(char *out, size_t outLen) {
 
 static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="zh"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>P2.5 128x64</title><style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;padding:50px 6px 6px;background:#111;color:#eee;
+<title>P2.5 128x64</title><style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;padding:69px 6px 6px;background:#111;color:#eee;
  font-size:13px;height:100vh;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden}
-#gbar{position:fixed;top:0;left:0;right:0;z-index:60;height:44px;box-sizing:border-box;padding:3px 6px;
+#gbar{position:fixed;top:0;left:0;right:0;z-index:60;padding:3px 6px;box-sizing:border-box;
  background:#0d0d0d;border-bottom:1px solid #2a2a2a;display:flex;flex-direction:column;gap:2px}
-#gbar .r{display:flex;align-items:center;gap:6px;min-width:0;height:18px}
-#gbar input[type=range]{flex:1;min-width:50px;height:14px;margin:0}
-#gbar button{padding:0 6px;font-size:11px;height:18px}
-#gstat{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ad;font-size:10px}
+#gbar .r{display:flex;align-items:center;gap:6px;min-width:0}
+#gbar input[type=range]{flex:1 1 auto;min-width:90px}
+#gbar button{flex:0 0 auto;min-width:44px;height:32px;min-height:32px;padding:0 6px;font-size:14px}
+#gstat{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ad;font-size:11px}
 header{flex:0 0 auto;position:sticky;top:0;z-index:10;background:#111;border-bottom:1px solid #222}
 main{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:6px 2px 2px}
 footer{flex:0 0 auto;font-size:11px;color:#777;padding-top:2px}
-h1{font-size:13px;margin:0;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+h1{font-size:14px;margin:0;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
 #pb{display:inline-block;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
 .row1{display:flex;align-items:center;gap:8px}
 nav{display:flex;gap:4px;flex:1}
-nav a{flex:1;text-align:center;padding:6px 4px;border-radius:6px;background:#222;color:#bbb;text-decoration:none;font-size:12px}
+nav a{flex:1;display:flex;align-items:center;justify-content:center;min-height:34px;padding:4px;border-radius:6px;background:#222;color:#bbb;text-decoration:none;font-size:14px}
 nav a.on{background:#2d7ef7;color:#fff}
 section{display:none}section.on{display:block}
 .acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(72px,1fr));gap:4px;margin:4px 0 0}
 .acts.c2{grid-template-columns:repeat(auto-fit,minmax(120px,1fr))}
 .acts.hide{display:none}
-h2{font-size:11px;margin:4px 0 1px;color:#9ad}
-textarea,input[type=text]{width:100%;font-size:13px;padding:5px 7px;box-sizing:border-box;border-radius:6px;border:1px solid #444;background:#1c1c1c;color:#eee}
-textarea{height:30px;resize:none}
-.row{display:flex;gap:6px;align-items:center;margin:4px 0;flex-wrap:wrap}
-button{padding:7px 6px;font-size:12px;border-radius:6px;border:0;background:#2d7ef7;color:#fff;min-width:0}
+h2{font-size:14px;margin:8px 0 2px;color:#9ad}
+h2:first-child{margin-top:0}
+textarea,input[type=text]{width:100%;font-size:14px;padding:6px 8px;box-sizing:border-box;border-radius:6px;border:1px solid #444;background:#1c1c1c;color:#eee;min-height:34px}
+textarea{height:40px;resize:none}
+.row{display:flex;gap:6px;align-items:center;margin:6px 0;flex-wrap:wrap}
+button{padding:6px 10px;font-size:14px;border-radius:6px;border:0;background:#2d7ef7;color:#fff;min-width:0;min-height:34px}
 button.gray{background:#444}button:disabled{opacity:.5}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:4px 0}
-.grid2 label{display:flex;align-items:center;gap:4px;font-size:12px;min-width:0}
-input[type=color]{width:34px;height:26px;border:0;background:none;padding:0}
-input[type=number]{width:54px;background:#1c1c1c;color:#eee;border:1px solid #444;border-radius:5px;padding:3px 5px;font-size:12px}
-input[type=range]{flex:1;min-width:60px}
-select{background:#1c1c1c;color:#eee;border:1px solid #444;border-radius:5px;padding:3px 4px;font-size:12px;min-width:0}
-label{font-size:12px;display:flex;align-items:center;gap:4px}
-#st{font-size:11px;min-height:14px;padding:2px 0;color:#9ad}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;margin:6px 0}
+.f{display:grid;grid-template-columns:auto 1fr;gap:6px;align-items:center;font-size:14px;min-width:0}
+.f>*{min-width:0}
+.f>*:nth-child(2){width:100%}
+.ctl{display:flex;align-items:center;gap:6px;min-width:0}
+.ctl input[type=range]{flex:1;min-width:60px}
+input[type=color]{width:44px;height:34px;border:0;background:none;padding:0}
+input[type=number]{width:72px;height:34px;background:#1c1c1c;color:#eee;border:1px solid #444;border-radius:5px;padding:0 6px;font-size:14px}
+input[type=checkbox]{width:20px;height:20px;margin:0}
+input[type=radio]{width:20px;height:20px;margin:0}
+input[type=range]{flex:1;min-width:90px;height:32px;-webkit-appearance:none;appearance:none;background:transparent;margin:0}
+input[type=range]::-webkit-slider-runnable-track{height:8px;background:#333;border-radius:4px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#2d7ef7;margin-top:-7px}
+input[type=range]::-moz-range-track{height:8px;background:#333;border-radius:4px}
+input[type=range]::-moz-range-thumb{width:22px;height:22px;border:0;border-radius:50%;background:#2d7ef7}
+select{height:34px;background:#1c1c1c;color:#eee;border:1px solid #444;border-radius:5px;padding:0 6px;font-size:14px;min-width:96px}
+label{font-size:14px;display:flex;align-items:center;gap:6px}
+#st{font-size:12px;min-height:16px;padding:2px 0;color:#9ad}
 #st.ok{color:#4ade80}#st.err{color:#f87171}
 details.adv{margin:6px 0;border:1px solid #333;border-radius:6px;padding:0 7px}
 details.adv summary{font-size:12px;color:#9ad;cursor:pointer;padding:5px 0}
@@ -1634,11 +1645,12 @@ details.adv summary{font-size:12px;color:#9ad;cursor:pointer;padding:5px 0}
  background-image:linear-gradient(to right,rgba(255,255,255,.18) 1px,transparent 1px),
                   linear-gradient(to bottom,rgba(255,255,255,.18) 1px,transparent 1px);
  background-size:12.5% 25%;box-shadow:inset 0 0 0 1px rgba(255,255,255,.35)}
-#tprev{width:256px;height:128px;max-width:100%;background:#000;border:1px solid #333;
+#tprev{width:min(100%,208px);height:auto;aspect-ratio:2/1;background:#000;border:1px solid #333;
  border-radius:6px;image-rendering:pixelated}
 #prev{width:min(100%,256px);height:auto;aspect-ratio:2/1;display:block;margin:0 auto;background:#000;border:1px solid #333;
  border-radius:6px;image-rendering:pixelated}
-.small{font-size:11px;color:#9ad}
+.small{font-size:12px;color:#9ad}
+@media (max-height:660px){footer{display:none}}
 @media (max-height:600px){#tprev{width:192px;height:96px}#prev{width:min(100%,192px)}textarea{height:26px}h2{display:none}footer{display:none}}
 .hint{font-size:11px;color:#888;margin:4px 0}
 .hint.ok{color:#4ade80}.hint.err{color:#f87171}
@@ -1649,13 +1661,16 @@ button:disabled{opacity:.45}
 <div id="gbar">
  <div class="r">
   <input type="range" id="br" min="0" max="128" value="60" oninput="setBright(this.value)" onchange="setBright(this.value)">
-  <span class="small">亮度 <b id="brv">60</b>/<span id="brcap">128</span></span>
   <button class="gray" id="bboost" onclick="boost()">提升</button>
   <button class="gray" onclick="clearScreen()">黑屏</button>
   <button class="gray" onclick="stopAll()">停止</button>
   <button class="gray" id="breboot" onclick="rebootDev()">重启</button>
  </div>
- <div class="r"><span class="small" id="gstat">—</span><span class="small" id="eff">≈-- A</span></div>
+ <div class="r">
+  <span class="small">亮度 <b id="brv">60</b>/<span id="brcap">128</span></span>
+  <span class="small" id="eff">≈-- A</span>
+  <span id="gstat">—</span>
+ </div>
 </div>
 <header id="top">
  <div class="row1"><h1>P2.5 128x64 <span id="pb" class="small">build __BUILD__</span></h1>
@@ -1678,35 +1693,35 @@ button:disabled{opacity:.45}
 <section id="v-text">
  <h2>通知（队列 8）</h2>
  <textarea id="ntxt" placeholder="通知内容，例如：开会 10:30 会议室 A"></textarea>
- <div class="grid2">
-  <label>颜色 <input type="color" id="ncol" value="#ffffff"></label>
-  <label>对齐 <select id="nalign"><option value="center">居中</option><option value="left">左对齐</option></select></label>
-</div>
+ <div class="row2">
+  <label class="f"><span>颜色</span><input type="color" id="ncol" value="#ffffff"></label>
+  <label class="f"><span>对齐</span><select id="nalign"><option value="center">居中</option><option value="left">左对齐</option></select></label>
+ </div>
  <h2>滚动字幕</h2>
  <input type="text" id="mtxt" placeholder="滚动内容">
- <div class="grid2">
-  <label>颜色 <input type="color" id="mcol" value="#00ffff"></label>
-  <label>速度 <select id="mspeed"><option value="20">20 ms/px 快</option><option value="40" selected>40 ms/px</option><option value="80">80 ms/px</option><option value="160">160 ms/px</option><option value="240">240 ms/px 慢</option></select></label>
+ <div class="row2">
+  <label class="f"><span>颜色</span><input type="color" id="mcol" value="#00ffff"></label>
+  <label class="f"><span>速度</span><select id="mspeed"><option value="20">20 ms/px 快</option><option value="40" selected>40 ms/px</option><option value="80">80 ms/px</option><option value="160">160 ms/px</option><option value="240">240 ms/px 慢</option></select></label>
  </div>
  <h2>静态文本</h2>
  <textarea id="txt" placeholder="多行文本，\n 换行"></textarea>
- <div class="grid2">
-  <label>颜色 <input type="color" id="col" value="#ffffff"></label>
-  <label>对齐 <select id="align"><option value="left">左</option><option value="center" selected>中</option><option value="right">右</option></select></label>
+ <div class="row2">
+  <label class="f"><span>颜色</span><input type="color" id="col" value="#ffffff"></label>
+  <label class="f"><span>对齐</span><select id="align"><option value="left">左</option><option value="center" selected>中</option><option value="right">右</option></select></label>
  </div>
  <details class="adv"><summary>高级：行距 / 最多行 / 横向滚动 / idle 画面</summary>
-  <div class="grid2">
-   <label>停留 <input type="number" id="nhold" value="3000" min="500" max="10000" step="500">ms</label>
-   <label>字号 <select id="tsize"><option value="1" selected>1x 16px</option><option value="2">2x 32px</option><option value="3">3x 48px</option></select></label>
-   <label>滚动循环 <input type="checkbox" id="mloop" checked></label>
-   <label>行距 <select id="line"><option>16</option><option selected>18</option><option>20</option><option>24</option></select></label>
-   <label>最多行 <select id="maxl"><option>2</option><option>3</option><option selected>4</option></select></label>
-   <label>字号行距 <select id="tline"><option value="0" selected>自动</option><option value="16">16</option><option value="18">18</option><option value="24">24</option></select></label>
-   <label>横向滚动 <input type="checkbox" id="scroll"></label>
-   <label>速度 <select id="speed"><option>20</option><option selected>40</option><option>80</option><option>160</option></select></label>
-   <label>循环 <input type="checkbox" id="loop" checked></label>
-   <label>idle 文本 <input type="text" id="itxt" value="P2.5 ready" placeholder="空 = 纯黑"></label>
-   <label>idle 颜色 <input type="color" id="icol" value="#ffffff"></label>
+  <div class="row2">
+   <label class="f"><span>停留</span><input type="number" id="nhold" value="3000" min="500" max="10000" step="500"></label>
+   <label class="f"><span>字号</span><select id="tsize"><option value="1" selected>1x 16px</option><option value="2">2x 32px</option><option value="3">3x 48px</option></select></label>
+   <label class="f"><span>滚动循环</span><input type="checkbox" id="mloop" checked></label>
+   <label class="f"><span>行距</span><select id="line"><option>16</option><option selected>18</option><option>20</option><option>24</option></select></label>
+   <label class="f"><span>最多行</span><select id="maxl"><option>2</option><option>3</option><option selected>4</option></select></label>
+   <label class="f"><span>字号行距</span><select id="tline"><option value="0" selected>自动</option><option value="16">16</option><option value="18">18</option><option value="24">24</option></select></label>
+   <label class="f"><span>横向滚动</span><input type="checkbox" id="scroll"></label>
+   <label class="f"><span>速度</span><select id="speed"><option>20</option><option selected>40</option><option>80</option><option>160</option></select></label>
+   <label class="f"><span>循环</span><input type="checkbox" id="loop" checked></label>
+   <label class="f"><span>idle 文本</span><input type="text" id="itxt" value="P2.5 ready" placeholder="空 = 纯黑"></label>
+   <label class="f"><span>idle 颜色</span><input type="color" id="icol" value="#ffffff"></label>
   </div>
   <div class="small" id="tinfo">预览按设备换行规则绘制</div>
  </details>
@@ -1715,20 +1730,20 @@ button:disabled{opacity:.45}
 <section id="v-image">
  <div class="row"><input type="file" id="file" accept="image/*"><span class="small" id="coords">拖图移动，捏合/滚轮缩放</span></div>
  <div id="stage" hidden><img id="src" alt=""><div id="grid"></div></div>
- <div class="grid2">
-  <label>缩放 <input type="range" id="zoom" min="100" max="300" value="100"><span class="small" id="zoomv">100%</span></label>
-  <label>风格 <select id="istyle"><option value="none" selected>1:1 原样</option><option value="photo">photo</option><option value="pixel">pixel</option><option value="mono">mono</option><option value="duo">duo</option></select></label>
+ <div class="row2">
+  <label class="f"><span>缩放</span><span class="ctl"><input type="range" id="zoom" min="100" max="300" value="100"><span class="small" id="zoomv">100%</span></span></label>
+  <label class="f"><span>风格</span><select id="istyle"><option value="none" selected>1:1 原样</option><option value="photo">photo</option><option value="pixel">pixel</option><option value="mono">mono</option><option value="duo">duo</option></select></label>
  </div>
  <details class="adv"><summary>高级：量化参数 / 亮度对比 / duo 配色</summary>
-  <div class="grid2">
-   <label>块 <select id="iblocks"><option>1</option><option selected>2</option><option>4</option></select></label>
-   <label>级 <select id="ilevels"><option>2</option><option>4</option><option selected>6</option><option>8</option><option>16</option><option>32</option></select></label>
-   <label>抖动 <input type="checkbox" id="idither" checked></label>
-   <label>反色 <input type="checkbox" id="invert"></label>
-   <label>亮度 <input type="number" id="ibri" value="0" min="-100" max="100" step="5"></label>
-   <label>对比 <input type="number" id="icontrast" value="0" min="-100" max="100" step="5"></label>
-   <label>duo 前景 <input type="color" id="ifg" value="#ffffff"></label>
-   <label>duo 背景 <input type="color" id="ibg" value="#000000"></label>
+  <div class="row2">
+   <label class="f"><span>块</span><select id="iblocks"><option>1</option><option selected>2</option><option>4</option></select></label>
+   <label class="f"><span>级</span><select id="ilevels"><option>2</option><option>4</option><option selected>6</option><option>8</option><option>16</option><option>32</option></select></label>
+   <label class="f"><span>抖动</span><input type="checkbox" id="idither" checked></label>
+   <label class="f"><span>反色</span><input type="checkbox" id="invert"></label>
+   <label class="f"><span>亮度</span><input type="number" id="ibri" value="0" min="-100" max="100" step="5"></label>
+   <label class="f"><span>对比</span><input type="number" id="icontrast" value="0" min="-100" max="100" step="5"></label>
+   <label class="f"><span>duo 前景</span><input type="color" id="ifg" value="#ffffff"></label>
+   <label class="f"><span>duo 背景</span><input type="color" id="ibg" value="#000000"></label>
   </div>
  </details>
  <div class="row"><canvas id="prev" width="128" height="64"></canvas></div>
