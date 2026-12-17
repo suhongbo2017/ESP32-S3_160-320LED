@@ -1679,7 +1679,6 @@ button:disabled{opacity:.45}
   <button onclick="send()">发送文本</button>
   <button onclick="notify()">发送通知</button>
   <button onclick="marquee()">开始滚动</button>
-  <button class="gray" onclick="setIdle()">设置 idle</button>
  </div>
  <div class="acts c2 hide" id="act-image">
   <button id="bsend" onclick="sendImage()">发送视窗内容 → 128x64</button>
@@ -1709,7 +1708,7 @@ button:disabled{opacity:.45}
   <label class="f"><span>颜色</span><input type="color" id="col" value="#ffffff"></label>
   <label class="f"><span>对齐</span><select id="align"><option value="left">左</option><option value="center" selected>中</option><option value="right">右</option></select></label>
  </div>
- <details class="adv"><summary>高级：行距 / 最多行 / 横向滚动 / idle 画面</summary>
+ <details class="adv"><summary>高级：行距 / 最多行 / 横向滚动</summary>
   <div class="row2">
    <label class="f"><span>停留</span><input type="number" id="nhold" value="3000" min="500" max="10000" step="500"></label>
    <label class="f"><span>字号</span><select id="tsize"><option value="1" selected>1x 16px</option><option value="2">2x 32px</option><option value="3">3x 48px</option></select></label>
@@ -1720,8 +1719,6 @@ button:disabled{opacity:.45}
    <label class="f"><span>横向滚动</span><input type="checkbox" id="scroll"></label>
    <label class="f"><span>速度</span><select id="speed"><option>20</option><option selected>40</option><option>80</option><option>160</option></select></label>
    <label class="f"><span>循环</span><input type="checkbox" id="loop" checked></label>
-   <label class="f"><span>idle 文本</span><input type="text" id="itxt" value="P2.5 ready" placeholder="空 = 纯黑"></label>
-   <label class="f"><span>idle 颜色</span><input type="color" id="icol" value="#ffffff"></label>
   </div>
   <div class="small" id="tinfo">预览按设备换行规则绘制</div>
  </details>
@@ -1865,11 +1862,6 @@ async function marquee(){
 async function stopAll(){
   const r=await call('/stop',{method:'POST'});
   show(r.ok?('已停止 '+r.text):('停止失败 HTTP '+r.code),r.ok);
-}
-async function setIdle(){
-  const r=await jpost('/idle',{text:document.getElementById('itxt').value,
-    color:document.getElementById('icol').value});
-  show(r.ok?('idle 已更新 '+r.text):('失败 HTTP '+r.code+' '+r.text),r.ok);
 }
 function tsize(){ return +document.getElementById('tsize').value; }
 function wrapLines(t, sz){
